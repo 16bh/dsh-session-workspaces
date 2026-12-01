@@ -491,8 +491,7 @@ window.__ModuleLoader__.load({
         showDot = Boolean(workspaces[0].mrs && workspaces[0].mrs.length)
       } else {
         icon = h(IconLayers, { size: 13 })
-        label = workspaces.length + ' 个工作区'
-        sub = workspaces.filter(function (workspace) { return Boolean(workspace.branch) }).length + ' 个分支'
+        label = '工作区'
         showDot = workspaces.some(function (workspace) { return workspace.mrs && workspace.mrs.length })
       }
 
@@ -568,7 +567,7 @@ window.__ModuleLoader__.load({
           ctx.slots.register({
             name: 'conversation.session.header.utilities',
             id: 'session-workspaces',
-            order: 4,
+            order: 1,
             inject: function (sessionId) { return { sessionId: sessionId } },
           }, function (props) {
             return h(WorkspaceChip, { sessionId: props.sessionId, onOpen: openSidebar })
