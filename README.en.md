@@ -24,7 +24,7 @@ dsh-session-workspaces keeps that information where you cannot miss it:
 - **Right-sidebar panel**, one card per workspace: current branch, checkout path (one-click copy), remote address (the whole line is a link), MR button.
 - **The branch is the one the session works on**: when a merge request exists, its source branch is shown; if the local checkout still sits on master, a grey `checkout master` tag follows, so the mismatch is explicit instead of confusing.
 - **The MR is the only action on a card**: an existing MR is a filled button (`#128` / `!34`); only when there is none do you get the dashed `New MR` fallback. The two are mutually exclusive.
-- **One card per repository, not per checkout**: when the same repository has both a dev checkout and a master checkout, only the dev one is shown (see below).
+- **One card per repository, not per checkout**: when the repository also has a dev checkout, or the session moved on to another checkout of it, only the one actually in use is shown (see below).
 - **Read-only**: the plugin reads the session log and runs `git` queries; it never modifies a repository and never calls out on its own.
 - Light and dark themes, Chinese and English UI.
 
@@ -77,7 +77,7 @@ The top level also carries `cwd`, `gitAvailable` and `generatedAt`.
 - **Opening it**: clicking the header chip asks the host to expand this plugin's tab in the right sidebar; clicking again only refocuses the already-open tab (there is exactly one). The tab stays mounted, so switching away and back keeps scroll position and refresh state.
 - **Several workspaces**: cards stack vertically, and any workspace with an MR carries a dot; no extra switcher is needed.
 - **No git workspace**: the chip reads `directory name | not git`, and the panel explains the situation and shows the current working directory.
-- **De-duplication**: when one repository has both a dev checkout and a master/main checkout, only the dev one is shown (next section).
+- **De-duplication**: when one repository has both a dev checkout and a master/main checkout, or the session moved to another checkout of it, only the one in use is shown (next section).
 - **MR and "new MR" never coexist**: a card that already has an MR does not also offer the create link — two links doing the same thing only make the reader choose. Nor are there secondary "open branch" / "repository home" buttons: the remote address line is the link.
 - **On a card**: copy path, copy branch, refresh in the corner; the footer states where the data comes from and shows the reason when a refresh fails.
 - Every external link uses `target=_blank` and `rel="noreferrer noopener"`.
@@ -87,8 +87,10 @@ The top level also carries `cwd`, `gitAvailable` and `generatedAt`.
 A project often has two checkouts side by side: the dev one you actually work in, and a master/main one kept for comparison or release work. To a reader those are the same workspace, so the plugin de-duplicates before returning:
 
 - **Same repository** is decided by the parsed remote (`host/projectPath`, shared by both clones); without a remote it falls back to `repositoryPath` (a main checkout and its worktrees share the same git common directory).
-- **When the group contains a dev branch** (`dev`, `develop`, `development`, and derived names such as `dev-*`, `dev/*`; an MR source branch counts too), the other checkouts that sit on master/main are dropped.
-- **The checkout the session is currently in is never dropped**, even when it sits on master; a group without a dev member is returned unchanged, so `feature + main` still shows both.
+- **When the group contains a dev branch** (`dev`, `develop`, `development`, and derived names such as `dev-*`, `dev/*`), the other checkouts that sit on master/main are dropped.
+- **When the session moved on to another checkout of the same repository** (a worktree, a feature clone), the checkouts that sit on master/main are dropped as well — they were the starting point, not the workspace.
+- **Membership follows the branch the checkout sits on, not the branch the card displays**: a master checkout carrying a merge request displays that merge request's source branch, and judging it by the displayed branch would stop it from looking like master, leaving it beside the worktree of that same branch.
+- **The checkout the session is currently in is never dropped**, even when it sits on master; a group matching neither rule is returned unchanged, so `feature + main` still shows both.
 
 De-duplication runs before name disambiguation — otherwise the two same-named checkouts would first be prefixed with their parent directories and no longer look like the same repository.
 
