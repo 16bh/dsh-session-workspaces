@@ -250,14 +250,17 @@ async function inspectSession(session) {
   const workspaces = await Promise.all(
     [...groups.values()].map((group) => describeWorkspace(group, mrHits, activeRoot)),
   )
-  disambiguateNames(dropSupersededCheckouts(workspaces))
+  // Both helpers return what they kept: dropping a checkout builds a new array,
+  // so its result has to be the one returned, not the array passed in.
+  const kept = dropSupersededCheckouts(workspaces)
+  disambiguateNames(kept)
 
   return {
     sessionId: session.id ?? '',
     cwd: activeCwd || headerCwd || '',
     gitAvailable,
     generatedAt: Date.now(),
-    workspaces,
+    workspaces: kept,
   }
 }
 
