@@ -1,0 +1,750 @@
+/**
+ * Host half of the session-workspaces plugin.
+ *
+ * Exposes one read-only route that answers, for one session:
+ *   - which working directories / git repositories the session touched,
+ *   - the current branch of each repository (plus detached-HEAD commits),
+ *   - the merge-request (or pull-request) links mentioned in the session log.
+ *
+ * The client half renders that answer in the conversation header.
+ */
+import { execFile } from 'node:child_process'
+import { existsSync, realpathSync, statSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+
+export const name = 'dsh-session-workspaces'
+export const inject = ['webServer', 'sessions', 'connection']
+
+const ROUTE_PATH = '/session-workspaces/api/state'
+const CACHE_TTL_MS = 20_000
+const MAX_CACHE_ENTRIES = 24
+const MAX_CANDIDATES = 24
+const MAX_SCAN_CHARS = 12 * 1024 * 1024
+const GIT_TIMEOUT_MS = 4_000
+const NETWORK_TIMEOUT_MS = 8_000
+const MAX_MRS_PER_WORKSPACE = 6
+const REMOTE_TTL_MS = 5 * 60_000
+const MR_HEAD_TTL_MS = 2 * 60_000
+const MAX_REMOTE_CACHE = 16
+
+/** Event types whose payload may carry a merge-request link. */
+const SCANNED_EVENT_TYPES = new Set([
+  'tool/call',
+  'tool/ptc-dispatch',
+  'tool/ptc-dispatch-start',
+  'tool/result',
+  'assistant/message',
+  'user/message',
+  'command/run',
+  'command/done',
+  'system/message',
+  'developer/message',
+])
+
+/** Tool names whose arguments may name a working directory. */
+const DIRECTORY_TOOL_NAMES = /(^|[-_.])(bash|shell|worktree|working-directory|working_directory|workspace)($|[-_.])/i
+const DIRECTORY_ARG_KEYS = ['workdir', 'cwd', 'path', 'directory', 'repoPath', 'repositoryRoot']
+
+/** Tool names whose arguments may name a file inside some repository. */
+const FILE_TOOL_NAMES = /(^|[-_.])(read|write|edit|read_image|grep|glob|apply_patch)($|[-_.])/i
+const FILE_ARG_KEYS = ['file_path', 'filePath', 'path']
+
+/**
+ * `cd <dir>` inside a shell command. Only entering a directory counts: a bare
+ * `git -C <dir>` inspects the repository without working in it, so it must not
+ * promote a directory into a workspace of its own.
+ */
+const CD_TARGET = /(?<![\w./-])cd\s+("([^"]+)"|'([^']+)'|([^\s;&|()]+))/g
+
+/** Branches that are never the source branch of a merge request. */
+const DEFAULT_BRANCH = /^(?:master|main|develop|dev|trunk|HEAD)$/
+
+/** The working branch: its checkout already says what the repository is. */
+const DEV_BRANCH = /^(?:dev|develop|development)(?:[-_/].*)?$/i
+
+/** The branch a duplicate checkout of the same repository usually sits on. */
+const CANONICAL_BRANCH = /^(?:master|main)$/i
+
+/** Paths that are never a session workspace, however often they appear. */
+const SYSTEM_PATH = /^(?:\/(?:usr|opt|bin|sbin|etc|tmp|var\/folders|private\/var|private\/tmp|nix|Library|Applications)(?:\/|$)|.*\/node_modules(?:\/|$))/
+
+const URL_PATTERN = /https?:\/\/[^\s"'<>()\[\]{}|]+/g
+const GITLAB_MR_PATTERN = /\/-\/merge_requests\/(\d+)(?:[/?#]|$)/
+const GITHUB_PR_PATTERN = /\/pull\/(\d+)(?:[/?#]|$)/
+
+export function apply(ctx) {
+  const cache = new Map()
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: ROUTE_PATH,
+    handler: (req, res) => handleRequest(ctx, cache, req, res),
+  }))
+}
+
+async function handleRequest(ctx, cache, req, res) {
+  let admitted = false
+  try {
+    admitted = isAdmitted(ctx, req)
+  } catch (error) {
+    return sendJson(res, 500, failure('admission_unavailable', String(error?.message ?? error)))
+  }
+  if (!admitted) return sendJson(res, 403, failure('forbidden', '这个接口仅对本机 DSH 界面开放'))
+
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return sendJson(res, 405, failure('method_not_allowed', '仅支持 GET'))
+  }
+
+  let sessionId = ''
+  try {
+    sessionId = new URL(req.url ?? '/', 'http://dsh.internal').searchParams.get('sessionId') ?? ''
+  } catch {
+    sessionId = ''
+  }
+  if (!sessionId) return sendJson(res, 400, failure('bad_request', '缺少 sessionId'))
+
+  const session = ctx.sessions.get(sessionId)
+  if (!session) return sendJson(res, 404, failure('not_found', '找不到这个会话'))
+
+  const cacheKey = sessionId + ':' + String(session.seq ?? 0)
+  const cached = cache.get(cacheKey)
+  if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+    return sendJson(res, 200, { ok: true, value: cached.value })
+  }
+
+  let value
+  try {
+    value = await inspectSession(session)
+  } catch (error) {
+    return sendJson(res, 500, failure('internal_error', String(error?.message ?? error)))
+  }
+
+  cache.set(cacheKey, { at: Date.now(), value })
+  while (cache.size > MAX_CACHE_ENTRIES) {
+    const oldest = cache.keys().next()
+    if (oldest.done) break
+    cache.delete(oldest.value)
+  }
+
+  sendJson(res, 200, { ok: true, value })
+}
+
+/* ------------------------------------------------------------------ */
+/* admission                                                           */
+/* ------------------------------------------------------------------ */
+
+function isAdmitted(ctx, req) {
+  const connection = ctx.connection ?? ctx.get?.('connection')
+  if (!connection) return false
+
+  let authentication
+  try {
+    authentication = ctx.get?.('connection.authentication')
+  } catch {
+    authentication = undefined
+  }
+
+  const refused = (verdict) => verdict !== null && typeof verdict === 'object' && 'rejection' in verdict
+
+  if (typeof connection.requestRejection === 'function') {
+    return connection.requestRejection(req) === undefined
+  }
+  if (typeof connection.admit === 'function') {
+    return !refused(connection.admit(req, authentication))
+  }
+  throw new TypeError('connection exposes neither requestRejection nor admit')
+}
+
+function sendJson(res, status, body) {
+  try {
+    res.statusCode = status
+    res.setHeader('content-type', 'application/json; charset=utf-8')
+    res.setHeader('cache-control', 'no-store')
+    res.end(JSON.stringify(body))
+  } catch {
+    /* the client may have gone away already */
+  }
+}
+
+function failure(code, message) {
+  return { ok: false, error: { code, message } }
+}
+
+/* ------------------------------------------------------------------ */
+/* session inspection                                                  */
+/* ------------------------------------------------------------------ */
+
+async function inspectSession(session) {
+  const header = session.header ?? {}
+  const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+
+  const candidates = []
+  const seenCwds = new Set()
+  const addCandidate = (cwd, source) => {
+    if (typeof cwd !== 'string') return
+    const trimmed = cwd.trim()
+    if (!trimmed || !isAbsolute(trimmed)) return
+    const resolved = resolve(trimmed)
+    if (seenCwds.has(resolved)) return
+    seenCwds.add(resolved)
+    if (candidates.length >= MAX_CANDIDATES) return
+    candidates.push({ cwd: resolved, source })
+  }
+
+  const headerCwd = typeof header.cwd === 'string' ? header.cwd : ''
+  addCandidate(headerCwd, 'session')
+
+  let activeCwd = headerCwd
+  let scanBudget = MAX_SCAN_CHARS
+  let hitIndex = 0
+  const mrHits = []
+
+  for (const event of events) {
+    const type = event?.type
+    const data = event?.data
+    if (type === 'working-directory/change') {
+      const cwd = data?.cwd
+      if (typeof cwd === 'string' && cwd) {
+        activeCwd = cwd
+        addCandidate(cwd, 'directory')
+      }
+      continue
+    }
+    if (type === 'plugin:worktree/created') {
+      addCandidate(data?.path, 'worktree')
+      addCandidate(data?.repositoryRoot, 'worktree')
+      continue
+    }
+    // PTC sessions dispatch inner tool calls as their own events, and the
+    // arguments there are already parsed objects; plain tool/call carries a JSON string.
+    if (typeof data?.name === 'string' && data?.arguments !== undefined) {
+      collectToolDirectories(data.name, data.arguments, addCandidate)
+    }
+    if (scanBudget <= 0 || !SCANNED_EVENT_TYPES.has(type)) continue
+    const text = safeJson(data)
+    if (!text) continue
+    scanBudget -= text.length
+    hitIndex = collectMergeRequests(text, mrHits, hitIndex)
+  }
+
+  const gitAvailable = await detectGit()
+  const groups = new Map()
+
+  if (gitAvailable) {
+    for (const candidate of candidates) {
+      if (!isDirectory(candidate.cwd)) continue
+      const toplevel = await git(['rev-parse', '--show-toplevel'], candidate.cwd)
+      if (!toplevel) continue
+      const root = safeRealpath(toplevel)
+      let group = groups.get(root)
+      if (!group) {
+        group = { path: root, cwds: [], sources: new Set() }
+        groups.set(root, group)
+      }
+      if (!group.cwds.includes(candidate.cwd)) group.cwds.push(candidate.cwd)
+      group.sources.add(candidate.source)
+    }
+  }
+
+  const activeRoot = activeCwd ? safeRealpath(activeCwd) : ''
+  const workspaces = await Promise.all(
+    [...groups.values()].map((group) => describeWorkspace(group, mrHits, activeRoot)),
+  )
+  disambiguateNames(dropSupersededCheckouts(workspaces))
+
+  return {
+    sessionId: session.id ?? '',
+    cwd: activeCwd || headerCwd || '',
+    gitAvailable,
+    generatedAt: Date.now(),
+    workspaces,
+  }
+}
+
+async function describeWorkspace(group, mrHits, activeRoot) {
+  const [branchName, headCommit, originUrl, remotes, gitDir, commonDir] = await Promise.all([
+    git(['rev-parse', '--abbrev-ref', 'HEAD'], group.path),
+    git(['rev-parse', '--short', 'HEAD'], group.path),
+    git(['remote', 'get-url', 'origin'], group.path),
+    git(['remote'], group.path),
+    git(['rev-parse', '--git-dir'], group.path),
+    git(['rev-parse', '--git-common-dir'], group.path),
+  ])
+
+  let remoteUrl = originUrl
+  if (!remoteUrl && remotes) {
+    const first = remotes.split('\n').map((line) => line.trim()).filter(Boolean)[0]
+    if (first) remoteUrl = await git(['remote', 'get-url', first], group.path)
+  }
+
+  const resolvedGitDir = gitDir ? resolve(group.path, gitDir) : ''
+  const resolvedCommonDir = commonDir ? resolve(group.path, commonDir) : ''
+  const isWorktree = Boolean(resolvedGitDir && resolvedCommonDir && resolvedGitDir !== resolvedCommonDir)
+
+  let repositoryPath = resolvedCommonDir || group.path
+  if (basename(repositoryPath) === '.git') repositoryPath = dirname(repositoryPath)
+
+  const detached = !branchName || branchName === 'HEAD'
+  const branch = detached ? '' : branchName
+  const remote = parseRemote(remoteUrl)
+  const mrs = associateMergeRequests(mrHits, remote)
+  // The checkout usually sits on its own branch (master), while the work the
+  // session did lives on the merge request's source branch: show that one.
+  const mrBranch = await resolveMergeRequestBranch(group.path, remote, mrs)
+  const displayBranch = mrBranch || branch
+
+  return {
+    id: group.path,
+    path: group.path,
+    name: basename(repositoryPath) || basename(group.path),
+    repositoryPath,
+    worktreeName: isWorktree ? basename(group.path) : '',
+    isWorktree,
+    cwds: group.cwds,
+    sources: [...group.sources],
+    branch,
+    mrBranch,
+    detached,
+    commit: detached ? (headCommit ?? '') : '',
+    remote,
+    mrCreateUrl: remote ? buildMrCreateUrl(remote, displayBranch) : '',
+    mrs,
+    current: Boolean(activeRoot) && activeRoot === group.path,
+  }
+}
+
+function associateMergeRequests(hits, remote) {
+  const associated = []
+  const seen = new Set()
+  for (const hit of hits) {
+    if (!matchesRemote(hit.url, remote)) continue
+    if (seen.has(hit.url)) continue
+    seen.add(hit.url)
+    associated.push({ url: hit.url, kind: hit.kind, iid: hit.iid, host: hit.host })
+    if (associated.length >= MAX_MRS_PER_WORKSPACE) break
+  }
+  return associated
+}
+
+function matchesRemote(url, remote) {
+  if (!remote) return false
+  const host = safeHost(url).toLowerCase()
+  if (host && host !== remote.host.toLowerCase()) return false
+  const path = url.toLowerCase().replace(/^https?:\/\/[^/]+/i, '').replace(/[?#].*$/, '')
+  return path.startsWith('/' + remote.projectPath.toLowerCase())
+}
+
+
+/* ------------------------------------------------------------------ */
+/* merge request source branch                                         */
+/* ------------------------------------------------------------------ */
+
+const remoteCache = new Map()
+
+/**
+ * The branch a merge request was opened from, so the panel can show the work
+ * the session actually did instead of the branch its checkout happens to sit
+ * on. GitLab publishes `refs/merge-requests/<iid>/head`, GitHub
+ * `refs/pull/<iid>/head`; that commit is then looked up among the repository
+ * branches. Best effort: an unreachable remote simply yields '' and the
+ * checkout branch stays on screen.
+ */
+async function resolveMergeRequestBranch(repoPath, remote, mrs) {
+  if (!remote || !mrs.length) return ''
+  const mr = mrs.find((item) => item && item.iid)
+  if (!mr) return ''
+  const headRef = remote.kind === 'github'
+    ? 'refs/pull/' + mr.iid + '/head'
+    : 'refs/merge-requests/' + mr.iid + '/head'
+  const commit = await mergeRequestHead(repoPath, headRef)
+  if (!commit) return ''
+  const local = await branchesAtCommit(repoPath, commit)
+  const candidates = local.length ? local : await remoteBranchesAtCommit(repoPath, commit)
+  return pickSourceBranch(candidates)
+}
+
+function pickSourceBranch(names) {
+  const cleaned = names.filter((name) => name && name !== 'HEAD' && !/^origin$/.test(name))
+  if (!cleaned.length) return ''
+  const preferred = cleaned.filter((name) => !DEFAULT_BRANCH.test(name) && !/^release[-_/]/i.test(name))
+  const pool = preferred.length ? preferred : cleaned.filter((name) => !DEFAULT_BRANCH.test(name))
+  const pick = (pool.length ? pool : cleaned).slice().sort((a, b) => a.length - b.length)
+  return pick[0]
+}
+
+/** Branches of this repository (local and remote-tracking) pointing at `commit`. */
+async function branchesAtCommit(repoPath, commit) {
+  const output = await git(['for-each-ref', '--format=%(objectname) %(refname)', 'refs/remotes', 'refs/heads'], repoPath)
+  if (!output) return []
+  const names = []
+  for (const line of output.split('\n')) {
+    const [sha, ref] = line.trim().split(' ')
+    if (sha !== commit || !ref) continue
+    names.push(ref.replace(/^refs\/remotes\/[^/]+\//, '').replace(/^refs\/heads\//, ''))
+  }
+  return names
+}
+
+/** Same answer, but read from the remote instead of the local ref cache. */
+async function remoteBranchesAtCommit(repoPath, commit) {
+  const heads = await remoteHeads(repoPath)
+  return heads.get(commit) ?? []
+}
+
+async function remoteHeads(repoPath) {
+  const cached = remoteCache.get(repoPath)
+  if (cached && Date.now() - cached.at < REMOTE_TTL_MS) return cached.heads
+  const output = await gitNetwork(['ls-remote', '--heads', 'origin'], repoPath)
+  const heads = new Map()
+  if (output) {
+    for (const line of output.split('\n')) {
+      const [sha, ref] = line.trim().split('\t')
+      if (!sha || !ref) continue
+      const name = ref.replace(/^refs\/heads\//, '')
+      const list = heads.get(sha)
+      if (list) list.push(name)
+      else heads.set(sha, [name])
+    }
+    remember(remoteCache, repoPath, { at: Date.now(), heads })
+  }
+  return heads
+}
+
+async function mergeRequestHead(repoPath, headRef) {
+  const key = repoPath + ' ' + headRef
+  const cached = remoteCache.get(key)
+  if (cached && Date.now() - cached.at < MR_HEAD_TTL_MS) return cached.sha
+  const output = await gitNetwork(['ls-remote', 'origin', headRef], repoPath)
+  const sha = output ? (output.split('\t')[0] ?? '') : ''
+  if (sha) remember(remoteCache, key, { at: Date.now(), sha })
+  return sha
+}
+
+function remember(cache, key, value) {
+  if (cache.size >= MAX_REMOTE_CACHE) cache.clear()
+  cache.set(key, value)
+}
+
+function collectToolDirectories(toolName, rawArguments, addCandidate) {
+  const wantsDirectory = DIRECTORY_TOOL_NAMES.test(toolName)
+  const wantsFile = FILE_TOOL_NAMES.test(toolName)
+  if (!wantsDirectory && !wantsFile) return
+  let parsed = rawArguments
+  if (typeof rawArguments === 'string') {
+    try {
+      parsed = JSON.parse(rawArguments)
+    } catch {
+      return
+    }
+  }
+  if (!parsed || typeof parsed !== 'object') return
+
+  const keys = wantsDirectory ? DIRECTORY_ARG_KEYS.concat(FILE_ARG_KEYS) : FILE_ARG_KEYS
+  for (const key of keys) {
+    const value = parsed[key]
+    if (typeof value !== 'string' || !isAbsolute(value) || SYSTEM_PATH.test(value)) continue
+    // A file argument names a file; its repository decides the workspace.
+    const root = repositoryRootOf(value)
+    if (root) addCandidate(root, 'tool:' + toolName)
+    else if (wantsDirectory && isAbsolute(value)) addCandidate(value, 'tool:' + toolName)
+  }
+
+  // Shell commands usually name the repository as "cd <dir> && ..." instead of
+  // the structured workdir field, so follow those.
+  if (typeof parsed.command === 'string') {
+    for (const token of cdTargets(parsed.command)) {
+      const root = repositoryRootOf(token)
+      if (root) addCandidate(root, 'command')
+    }
+  }
+}
+
+function collectMergeRequests(text, hits, hitIndex) {
+  let index = hitIndex
+  const pattern = new RegExp(URL_PATTERN.source, 'g')
+  let match
+  while ((match = pattern.exec(text)) !== null) {
+    let url = match[0].replace(/[.,;:!?*]+$/, '')
+    const gitlab = GITLAB_MR_PATTERN.exec(url)
+    const github = GITHUB_PR_PATTERN.exec(url)
+    if (!gitlab && !github) continue
+    url = url.replace(/[#?].*$/, '').replace(/\/+$/, '')
+    hits.push({
+      url,
+      kind: gitlab ? 'gitlab' : 'github',
+      iid: Number((gitlab ?? github)[1]),
+      host: safeHost(url),
+      at: index,
+    })
+    index += 1
+  }
+  // keep the most recent mention of each URL, newest first
+  const deduped = new Map()
+  for (const hit of hits) deduped.set(hit.url, hit)
+  hits.length = 0
+  hits.push(...[...deduped.values()].sort((a, b) => b.at - a.at))
+  return index
+}
+
+/* ------------------------------------------------------------------ */
+/* remotes and links                                                   */
+/* ------------------------------------------------------------------ */
+
+function parseRemote(rawUrl) {
+  if (typeof rawUrl !== 'string') return null
+  const raw = rawUrl.trim()
+  if (!raw) return null
+
+  let host = ''
+  let projectPath = ''
+  let scheme = 'https'
+
+  const withScheme = /^([a-z][a-z0-9+.-]*):\/\/([^/]+)\/(.+)$/i.exec(raw)
+  const scpLike = /^(?:([^@/]+)@)?([^:/]+):(.+)$/.exec(raw)
+
+  if (withScheme) {
+    scheme = withScheme[1].toLowerCase()
+    host = withScheme[2].replace(/^[^@]*@/, '').replace(/:\d+$/, '')
+    projectPath = withScheme[3]
+  } else if (scpLike && !raw.startsWith('/')) {
+    host = scpLike[2]
+    projectPath = scpLike[3]
+  } else {
+    return null
+  }
+
+  projectPath = projectPath
+    .replace(/^\/+/, '')
+    .replace(/^~[^/]*\//, '')
+    .replace(/\.git$/i, '')
+    .replace(/\/+$/, '')
+  if (!host || !projectPath) return null
+
+  const webScheme = scheme === 'ssh' || scheme === 'git' ? 'https' : scheme
+  return {
+    host,
+    projectPath,
+    webBase: webScheme + '://' + host + '/' + projectPath,
+    kind: /github/i.test(host) ? 'github' : 'gitlab',
+  }
+}
+
+function buildMrCreateUrl(remote, branch) {
+  if (!remote || !branch) return ''
+  if (remote.kind === 'github') {
+    return remote.webBase + '/compare/' + encodeURIComponent(branch) + '?expand=1'
+  }
+  return remote.webBase + '/-/merge_requests/new?merge_request%5Bsource_branch%5D=' + encodeURIComponent(branch)
+}
+
+function safeHost(url) {
+  try {
+    return new URL(url).host
+  } catch {
+    return ''
+  }
+}
+
+/** The branch a workspace is presented as: the merge request's source branch when it opened one. */
+function displayBranch(workspace) {
+  return String(workspace.mrBranch || workspace.branch || '').replace(/^origin\//, '')
+}
+
+/** The branch a checkout itself sits on, as opposed to the one the panel shows. */
+function checkoutBranch(workspace) {
+  return String(workspace.branch || '').replace(/^origin\//, '')
+}
+
+/**
+ * One repository checked out twice — the working checkout beside a master/main
+ * checkout of the same project — is one workspace, not two: the working branch
+ * already says what the repository is, and the panel would otherwise show the
+ * same project twice under one name.
+ *
+ * Grouping uses the remote, which two clones of one project share, and falls
+ * back to the repository path, which a main checkout and its worktrees share.
+ *
+ * Which checkout is the surplus one is decided on the branch the checkout sits
+ * on, not on the branch the panel displays: a master checkout whose merge
+ * request came from the work branch must still count as a master checkout,
+ * otherwise it survives beside the worktree that branch belongs to. The checkout
+ * the session is sitting in is never dropped, whatever branch it is on.
+ */
+function dropSupersededCheckouts(workspaces) {
+  const groups = new Map()
+  for (const workspace of workspaces) {
+    // Two clones of one project share the remote; a main checkout and its
+    // worktrees share repositoryPath. Without either, the checkouts are only
+    // namesakes and must both survive.
+    const key = workspace.remote
+      ? 'remote:' + workspace.remote.host.toLowerCase() + '/' + workspace.remote.projectPath.toLowerCase()
+      : 'repo:' + (workspace.repositoryPath || workspace.path)
+    const group = groups.get(key)
+    if (group) group.push(workspace)
+    else groups.set(key, [workspace])
+  }
+
+  const dropped = new Set()
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    const surplus = group.filter((workspace) => !workspace.current && CANONICAL_BRANCH.test(checkoutBranch(workspace)))
+    if (!surplus.length) continue
+    // The session moved on to another checkout of the same repository — a
+    // worktree, a feature clone: the master/main copies it started in are
+    // context, not workspaces.
+    const movedOn = group.some((workspace) => workspace.current && !CANONICAL_BRANCH.test(checkoutBranch(workspace)))
+    // Otherwise only an explicit dev checkout supersedes them.
+    if (!movedOn && !group.some((workspace) => DEV_BRANCH.test(checkoutBranch(workspace)))) continue
+    for (const workspace of surplus) dropped.add(workspace)
+  }
+  if (!dropped.size) return workspaces
+  return workspaces.filter((workspace) => !dropped.has(workspace))
+}
+
+function disambiguateNames(workspaces) {
+  // A worktree shares its repository name, so carry the worktree name instead
+  // of falling back to a parent directory: "storefront-admin · 277c".
+  for (const workspace of workspaces) {
+    if (!workspace.isWorktree) continue
+    const suffix = workspace.worktreeName && workspace.worktreeName !== workspace.name
+      ? workspace.worktreeName
+      : basename(dirname(workspace.path))
+    if (suffix && suffix !== workspace.name) workspace.name = workspace.name + ' · ' + suffix
+  }
+  const counts = new Map()
+  for (const workspace of workspaces) {
+    counts.set(workspace.name, (counts.get(workspace.name) ?? 0) + 1)
+  }
+  for (const workspace of workspaces) {
+    if ((counts.get(workspace.name) ?? 0) > 1) {
+      const parent = basename(dirname(workspace.path))
+      if (parent) workspace.name = parent + '/' + workspace.name
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* git plumbing                                                        */
+/* ------------------------------------------------------------------ */
+
+let gitPromise
+
+function detectGit() {
+  if (!gitPromise) {
+    gitPromise = new Promise((resolvePromise) => {
+      execFile('git', ['--version'], { timeout: GIT_TIMEOUT_MS }, (error) => resolvePromise(!error))
+    })
+  }
+  return gitPromise
+}
+
+function git(args, cwd) {
+  return new Promise((resolvePromise) => {
+    execFile(
+      'git',
+      ['-C', cwd, ...args],
+      {
+        timeout: GIT_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
+      },
+      (error, stdout) => {
+        if (error) return resolvePromise(null)
+        resolvePromise(String(stdout).trim() || null)
+      },
+    )
+  })
+}
+
+/** Same as `git`, for the few calls that talk to the remote. */
+function gitNetwork(args, cwd) {
+  return new Promise((resolvePromise) => {
+    execFile(
+      'git',
+      ['-C', cwd, ...args],
+      {
+        timeout: NETWORK_TIMEOUT_MS,
+        maxBuffer: 8 * 1024 * 1024,
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
+      },
+      (error, stdout) => {
+        if (error) return resolvePromise(null)
+        resolvePromise(String(stdout).trim() || null)
+      },
+    )
+  })
+}
+
+/**
+ * Nearest ancestor of `target` that contains a `.git` entry, or '' when the
+ * path is outside any repository. Bounded walk: repositories deeper than ten
+ * levels are not expected and not worth the stats.
+ */
+function repositoryRootOf(target) {
+  const resolved = resolve(target)
+  let current = resolved
+  if (!isDirectory(current)) {
+    if (!isFile(current)) return ''
+    current = dirname(current)
+  }
+  for (let depth = 0; depth < 10; depth += 1) {
+    if (hasGitEntry(current)) return current
+    const parent = dirname(current)
+    if (parent === current) return ''
+    current = parent
+  }
+  return ''
+}
+
+function hasGitEntry(directory) {
+  try {
+    return existsSync(join(directory, '.git'))
+  } catch {
+    return false
+  }
+}
+
+function isFile(target) {
+  try {
+    return statSync(target).isFile()
+  } catch {
+    return false
+  }
+}
+
+function cdTargets(text) {
+  const found = []
+  const pattern = new RegExp(CD_TARGET.source, 'g')
+  let match
+  while ((match = pattern.exec(text)) !== null) {
+    const token = (match[2] || match[3] || match[4] || '').replace(/[.,;:!?*)\]}]+$/, '')
+    if (!isAbsolute(token) || SYSTEM_PATH.test(token)) continue
+    if (!found.includes(token)) found.push(token)
+    if (found.length >= 8) break
+  }
+  return found
+}
+
+function isDirectory(target) {
+  try {
+    return statSync(target).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+function safeRealpath(target) {
+  try {
+    return realpathSync(target)
+  } catch {
+    return target
+  }
+}
+
+function safeJson(value) {
+  try {
+    return JSON.stringify(value) ?? ''
+  } catch {
+    return ''
+  }
+}

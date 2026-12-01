@@ -1,0 +1,54 @@
+{
+  "name": "dsh-session-workspaces",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "在会话头部显示这个会话碰过的每个工作区、它的当前分支与 MR 链接；点开是右侧栏里的工作区面板。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "workspace",
+    "git",
+    "branch",
+    "merge-request",
+    "sidebar"
+  ],
+  "license": "MIT",
+  "author": "16bh",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/16bh/dsh-session-workspaces.git"
+  },
+  "homepage": "https://github.com/16bh/dsh-session-workspaces#readme",
+  "bugs": {
+    "url": "https://github.com/16bh/dsh-session-workspaces/issues"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "README.en.md",
+    "LICENSE",
+    "docs",
+    "screenshots.json"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  }
+}

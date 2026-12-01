@@ -1,0 +1,135 @@
+# dsh-session-workspaces
+
+**中文** · [English](README.en.md)
+
+**DeepSeek Harness 的会话工作区面板。** 一个会话碰过的每个仓库、每个检出，各自停在哪个分支、对应哪个 MR，都摆在会话头部和右侧栏里——不用回头翻会话记录，就知道这次到底动了哪几个工作区。
+
+![DSH 右侧栏里的工作区面板](docs/sidebar.png)
+
+*截图里的仓库名、路径与 MR 编号都是示例数据。*
+
+## 它解决什么问题
+
+一个会话经常不止碰一个仓库：后端修接口、前端改文案、顺手再动一下插件本身。等到要写 MR、要回滚、要跟别人说「我改的是哪一支」的时候，得把整段会话往回翻——而当时看到的那些分支名、MR 编号，恰好都不在屏幕上。
+
+dsh-session-workspaces 把这件事做成常驻信息：
+
+- 会话头部的 chip 一直标着这个会话的工作区与分支；
+- 点一下，右侧栏展开「工作区」面板，每个工作区一张卡片；
+- 卡片上是分支、路径、远端仓库地址和 MR——MR 直接点开。
+
+## 你能得到什么
+
+- **头部 chip**：一个工作区显示 `分支图标 + 仓库名 | 分支`，多个显示 `2 个工作区 | 2 个分支`，有 MR 时带一个小圆点。
+- **右侧栏面板**，一个工作区一张卡片：当前分支、检出路径（一键复制）、远端地址（整行是链接）、MR 按钮。
+- **分支是「会话在干活的那一支」**：有 MR 时取 MR 的源分支；本地检出还停在 master 时，后面补一个灰色的 `检出 master` 提示，不会让你误以为分支不对。
+- **MR 是卡片上唯一的动作**：已有 MR 就显示实心按钮（`#128` / `!34`），没有 MR 才显示虚线边框的 `新建 MR`，两者互斥。
+- **同一个仓库的两个检出只显示一个**：既有 dev 检出又有 master 检出时，只留 dev 那个（见下节）。
+- **只读**：插件只读会话日志、跑 `git` 查询，不改仓库、不发请求。
+- 浅色 / 深色主题，中英文界面。
+
+## 安装
+
+### 从插件市场
+
+被 **dsh-market** 收录后，在 DSH 里 *插件 → 插件市场* 直接安装。
+
+### 手动安装（现在就能用）
+
+```bash
+dsh plugin --profile desktop add github:16bh/dsh-session-workspaces
+```
+
+锁版本安装：
+
+```bash
+dsh plugin --profile desktop add github:16bh/dsh-session-workspaces#v0.1.0
+```
+
+本地改代码调试用 `link:`（改动立刻生效，不需要重装）：
+
+```bash
+dsh plugin --profile desktop add link:/path/to/dsh-session-workspaces
+```
+
+装完重启 DSH，会话头部就会出现工作区 chip。
+
+## 显示内容
+
+宿主侧（`index.js`）读取会话日志里出现过的所有工作目录，逐个做 git 探测，返回：
+
+| 字段 | 含义 |
+| --- | --- |
+| `name` / `path` | 工作区名与绝对路径（同名工作区会自动加区分后缀） |
+| `branch` / `detached` / `commit` | 检出当前所在的分支、是否游离 HEAD、提交 |
+| `mrBranch` | 会话里那个 MR 的源分支（开发分支），通过远端 `refs/merge-requests/<iid>/head`（GitHub 为 `refs/pull/<iid>/head`）反查 |
+| `isWorktree` / `worktreeName` | 是否 git worktree 及其名字 |
+| `remote` | 解析出的托管平台：`host`、`projectPath`、`webBase`、`kind`（gitlab / github / gitee / unknown） |
+| `mrCreateUrl` | 新建 MR 的直达链接（带 source_branch） |
+| `mrs` | 会话日志里出现过的 MR 地址，解析出 `iid` 后去重 |
+| `current` | 是否为会话当前工作目录 |
+| `cwds` / `sources` | 命中的工作目录与来源 |
+
+顶层还带 `cwd`、`gitAvailable`、`generatedAt`。
+
+## 交互
+
+- **打开方式**：点头部 chip，宿主在右侧栏展开本插件的「工作区」标签页；再点一次只是把已打开的标签页重新聚焦（同一时刻只存在一份），不会叠加。标签页常驻挂载，切走再切回来不重置滚动与刷新状态。
+- **多个工作区**：标签页里卡片自上而下排列，有 MR 的工作区带小圆点，不占用额外的切换器。
+- **没有 git 工作区**：chip 显示 `目录名 | 非 Git`，标签页里给出说明与当前工作目录。
+- **去重**：同一个仓库既有 dev 检出又有 master/main 检出时，只展示 dev 那一个（见下节）。
+- **MR 与建 MR 入口互斥**：已有 MR 的卡片上不会再出现建 MR 的入口——两个链接做同一件事，只会让人多选一次。卡片上也没有「打开分支」「仓库首页」这类次要按钮：远端地址那行本身就是链接。
+- 卡片内：复制路径 / 复制分支、右上角刷新；底部注明数据来源，刷新失败时显示原因。
+- 所有外链都是 `target=_blank` + `rel="noreferrer noopener"`。
+
+## 同一个仓库的两个检出只显示一个
+
+同一个项目常常同时存在两个检出：dev 分支的（真正干活的）和 master/main 分支的（对照、发版用）。对使用者来说这是同一个工作区，所以插件在返回结果前做一次去重：
+
+- **判定同一仓库**：优先用解析出的远端（`host/projectPath`，两个克隆共享）；没有远端时退回 `repositoryPath`（主检出与它的 worktree 共享 git 公共目录）。
+- **组内存在 dev 分支**（`dev`、`develop`、`development` 及 `dev-*`、`dev/*` 这类派生名，MR 源分支也算）时，丢掉**其它**停在 master/main 的检出。
+- **会话当前所在的那个检出永远不会被丢掉**，即使它停在 master；没有 dev 成员的组原样返回，所以 `feature + main` 这类组合两个都会显示。
+
+去重在命名消歧之前完成，否则两个同名检出会先被加上父目录前缀，反而认不出是同一个仓库。
+
+## 工作区是怎么找出来的
+
+按证据强度依次收集，命中后统一用 `git rev-parse --show-toplevel` 归并成仓库（子目录、worktree 会自动收敛）：
+
+1. 会话头部的 `cwd`，以及会话日志里的 `working-directory/change`、`plugin:worktree/created` 事件；
+2. 工具参数里显式的目录：`workdir`、`cwd`、`directory` 等（bash / shell / worktree 类工具）；
+3. 文件类工具（read / write / edit / grep / glob）的 `file_path`，取其所属仓库；
+4. shell 命令里的 `cd <dir>`。
+
+只 `git -C <dir> log` 看一眼、既没 `cd` 进去也没读写文件的目录不算工作区——那只是查了别人的仓库。同理不会把命令里出现的任意绝对路径都算成工作区（否则 `/opt/homebrew`、`node_modules` 之类会被误收），临时目录（`/tmp`、`/private/tmp`）下的一次性克隆/工作树也不算。工作树的显示名会带上工作树标识，例如 `storefront-admin · 277c`。
+
+## 接口
+
+宿主注册一个只读路由：
+
+```
+GET /session-workspaces/api/state?sessionId=<id>
+```
+
+成功返回 `{ ok: true, value: { ... } }`，失败返回 `{ ok: false, error: { code, message } }`（例如会话不存在返回 404 `not_found`）。响应按 `sessionId + session.seq` 缓存。
+
+## 它是怎么挂上去的
+
+插件通过 `cordis.patch.yml` 挂到宿主路由；`client.js` 注册两个客户端插槽：
+
+- `conversation.session.header.utilities`：会话头部的 chip；
+- `sidebar.right.pane.tab`：右侧栏的面板本体，同时用 `sidebarRightTabs.register` 注册
+  `kind: 'session-workspaces'`，chip 点击时 `sidebarRight.openTab('session-workspaces')`。
+
+因此 `package.json` 的 `dsh.client.inject` 需要包含 `@deepseek-ai/dsh-client-ui-sidebar-right`，侧栏服务才会先于本插件注册。
+
+## 限制
+
+- 工作区来源是上面的证据，不扫描整个磁盘；只在命令里「看一眼」、既没 `cd` 过也没读写过的仓库不会显示。
+- MR 只从会话文本里识别链接（`/-/merge_requests/<id>`、`/pull/<id>`），不做平台 API 查询。
+- 依赖本机 `git` 命令；没有 git 时降级为「非 Git」提示。
+- 识别不了远端时（无 origin / 自建域名）只显示分支，不显示 MR 入口。
+
+## License
+
+MIT
