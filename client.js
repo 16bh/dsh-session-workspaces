@@ -471,9 +471,10 @@ window.__ModuleLoader__.load({
       const tone = state.phase === 'error' && !value ? 'danger' : (!workspaces.length ? 'muted' : undefined)
       let icon = h(IconBranch, { size: 13 })
       let label = ''
-      let sub = ''
       let showDot = false
 
+      // The label is always the same word: names, branch and counts live in the
+      // tooltip, so the chip keeps one width whatever the session is bound to.
       if (!workspaces.length) {
         if (state.phase === 'loading' && !value) {
           label = '定位工作区…'
@@ -482,12 +483,10 @@ window.__ModuleLoader__.load({
           label = '工作区不可用'
         } else {
           icon = h(IconFolder, { size: 13 })
-          label = (value && value.cwd && baseName(value.cwd)) || '未绑定工作区'
-          sub = '非 Git'
+          label = '工作区'
         }
       } else if (!multi) {
-        label = workspaces[0].name
-        sub = branchLabel(workspaces[0])
+        label = '工作区'
         showDot = Boolean(workspaces[0].mrs && workspaces[0].mrs.length)
       } else {
         icon = h(IconLayers, { size: 13 })
@@ -495,9 +494,13 @@ window.__ModuleLoader__.load({
         showDot = workspaces.some(function (workspace) { return workspace.mrs && workspace.mrs.length })
       }
 
-      const tip = workspaces.length
-        ? '工作区：' + workspaceSummary(workspaces)
-        : (state.phase === 'error' ? state.error : '本会话涉及的工作区')
+      const tip = workspaces.length === 1
+        ? '工作区：' + workspaces[0].name + ' · ' + branchLabel(workspaces[0])
+        : workspaces.length
+          ? '工作区：' + workspaceSummary(workspaces)
+          : (state.phase === 'error'
+            ? state.error
+            : (value && value.cwd ? '工作区：' + value.cwd + '（非 Git）' : '本会话涉及的工作区'))
 
       // The host draws the column; the chip only asks it to show this plugin's tab.
       return h('button', {
@@ -509,8 +512,6 @@ window.__ModuleLoader__.load({
       },
         h('span', { className: 'dsh-sw-chip-ico' }, icon),
         h('span', { className: 'dsh-sw-chip-name' }, label),
-        sub ? h('span', { className: 'dsh-sw-chip-sep' }) : null,
-        sub ? h('span', { className: 'dsh-sw-chip-sub' }, sub) : null,
         showDot ? h('span', { className: 'dsh-sw-dot', title: '有 MR 地址' }) : null)
     }
 
