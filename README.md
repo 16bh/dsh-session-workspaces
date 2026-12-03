@@ -44,7 +44,7 @@ dsh plugin --profile desktop add github:16bh/dsh-session-workspaces
 锁版本安装：
 
 ```bash
-dsh plugin --profile desktop add github:16bh/dsh-session-workspaces#v0.1.0
+dsh plugin --profile desktop add github:16bh/dsh-session-workspaces#v0.2.0
 ```
 
 本地改代码调试用 `link:`（改动立刻生效，不需要重装）：

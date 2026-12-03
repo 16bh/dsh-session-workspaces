@@ -44,7 +44,7 @@ dsh plugin --profile desktop add github:16bh/dsh-session-workspaces
 Pinned to a release:
 
 ```bash
-dsh plugin --profile desktop add github:16bh/dsh-session-workspaces#v0.1.0
+dsh plugin --profile desktop add github:16bh/dsh-session-workspaces#v0.2.0
 ```
 
 For local development use `link:` (edits take effect immediately, no reinstall):
