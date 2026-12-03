@@ -24,7 +24,7 @@ dsh-session-workspaces keeps that information where you cannot miss it:
 - **Right-sidebar panel**, one card per workspace: current branch, checkout path (one-click copy), remote address (the whole line is a link), MR button.
 - **Noise can be hidden**: an eye button on a card hides that workspace from the panel, and the collapsed `hidden` row at the bottom restores it (see below).
 - **The branch is the one the session works on**: when a merge request exists, its source branch is shown; if the local checkout still sits on master, a grey `checkout master` tag follows, so the mismatch is explicit instead of confusing.
-- **The MR is the only action on a card**: an existing MR is a filled button (`#128` / `!34`); only when there is none do you get the dashed `New MR` fallback. The two are mutually exclusive.
+- **The MR is the only action on a card**: an existing MR is a filled button (`#128` / `!34`); only when there is none do you get the dashed `New MR` fallback. The two are mutually exclusive, and a closed MR no longer appears at all (see below).
 - **One card per repository, not per checkout**: when the repository also has a working-branch checkout, only that one is shown (see below).
 - **Hands off your repositories**: it reads the session log and runs `git` queries; the only thing it writes is its own hide list.
 - Light and dark themes, Chinese and English UI.
@@ -94,6 +94,15 @@ A project often has two checkouts side by side: the dev one you actually work in
 
 De-duplication runs before name disambiguation — otherwise the two same-named checkouts would first be prefixed with their parent directories and no longer look like the same repository.
 
+## Closed merge requests are not shown
+
+The MR on a card is "the thing to do now". A closed one is history, so its link leaves the card.
+
+- **Where the state comes from**: one `glab api` (GitLab) / `gh api` (GitHub) call per `iid`, reusing the CLI credentials already on the machine — the plugin stores no token of its own. The answer is cached for 60 seconds.
+- **Only `closed` is dropped**: `merged` still shows, because a merged MR is the record of the work this session did. To drop it too, change one line in `dropClosedMergeRequests`.
+- **Unknown state keeps the link**: no `glab` / `gh`, no login, or no answer from the platform means the state is unknown, and the link stays. One extra link beats hiding real work.
+- **The branch is unaffected**: the card still shows the MR's source branch — the closed one included — so closing an MR never falls back to master.
+
 ## Hiding a workspace
 
 A session often mixes the repository you are actually changing with ones you merely peeked at. The eye button on a card hides that workspace; a collapsed `N hidden` row then appears at the bottom of the panel, which expands to list the hidden entries and to restore any of them.
@@ -142,7 +151,7 @@ That is why `dsh.client.inject` in `package.json` has to include `@deepseek-ai/d
 ## Limitations
 
 - Workspaces come from the evidence above; the plugin does not scan the disk. A repository that was only glanced at — never entered, never read or written — does not show up.
-- MRs are recognised from links in the session text (`/-/merge_requests/<id>`, `/pull/<id>`); no platform API is queried.
+- MRs are recognised from links in the session text (`/-/merge_requests/<id>`, `/pull/<id>`); each `iid` is then checked once with `glab` / `gh` so that closed MRs can be dropped. An MR whose state cannot be read is still shown.
 - A local `git` binary is required; without it the panel degrades to a "not git" notice.
 - Without a recognisable remote (no origin, or a self-hosted domain) only the branch is shown, and no MR entry is offered.
 

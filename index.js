@@ -9,7 +9,7 @@
  * The client half renders that answer in the conversation header.
  */
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
@@ -30,6 +30,7 @@ const NETWORK_TIMEOUT_MS = 8_000
 const MAX_MRS_PER_WORKSPACE = 6
 const REMOTE_TTL_MS = 5 * 60_000
 const MR_HEAD_TTL_MS = 2 * 60_000
+const MR_STATE_TTL_MS = 60_000
 const MAX_REMOTE_CACHE = 16
 
 /** Event types whose payload may carry a merge-request link. */
@@ -442,10 +443,13 @@ async function describeWorkspace(group, mrHits, activeRoot) {
   const detached = !branchName || branchName === 'HEAD'
   const branch = detached ? '' : branchName
   const remote = parseRemote(remoteUrl)
-  const mrs = associateMergeRequests(mrHits, remote)
+  const allMrs = associateMergeRequests(mrHits, remote)
   // The checkout usually sits on its own branch (master), while the work the
   // session did lives on the merge request's source branch: show that one.
-  const mrBranch = await resolveMergeRequestBranch(group.path, remote, mrs)
+  // A closed merge request still names the branch the session worked on, so
+  // the branch is resolved from every hit and only the links are filtered.
+  const mrBranch = await resolveMergeRequestBranch(group.path, remote, allMrs)
+  const mrs = await dropClosedMergeRequests(allMrs, remote)
   const displayBranch = mrBranch || branch
 
   return {
@@ -487,6 +491,103 @@ function matchesRemote(url, remote) {
   if (host && host !== remote.host.toLowerCase()) return false
   const path = url.toLowerCase().replace(/^https?:\/\/[^/]+/i, '').replace(/[?#].*$/, '')
   return path.startsWith('/' + remote.projectPath.toLowerCase())
+}
+
+/* ------------------------------------------------------------------ */
+/* merge request state                                                 */
+/* ------------------------------------------------------------------ */
+
+const mrStateCache = new Map()
+
+/**
+ * Closed merge requests are dropped before the panel sees them: the link is
+ * dead, and the workspace is better described by the entry that opens a new
+ * one. The state comes from the platform CLI (glab / gh), which already holds
+ * the user's credentials, so the plugin never stores a token of its own. When
+ * neither CLI is installed nor the platform answers, the state stays unknown
+ * and the link is kept — an unreachable API must not hide real work.
+ */
+async function dropClosedMergeRequests(mrs, remote) {
+  if (!mrs.length || !remote) return mrs
+  const states = await Promise.all(mrs.map((mr) => mergeRequestState(remote, mr.iid)))
+  return mrs.filter((_, index) => states[index] !== 'closed')
+}
+
+async function mergeRequestState(remote, iid) {
+  if (!iid) return ''
+  const key = remote.host + '/' + remote.projectPath + '!' + iid
+  const cached = mrStateCache.get(key)
+  if (cached && Date.now() - cached.at < MR_STATE_TTL_MS) return cached.state
+  const state = await readMergeRequestState(remote, iid)
+  remember(mrStateCache, key, { at: Date.now(), state })
+  return state
+}
+
+async function readMergeRequestState(remote, iid) {
+  if (remote.kind === 'github') {
+    const parsed = parseJson(await runCli('gh', ['api', '--hostname', remote.host, 'repos/' + remote.projectPath + '/pulls/' + iid]))
+    if (!parsed) return ''
+    // GitHub files a merged pull request under "closed"; merged_at tells them apart.
+    if (parsed.merged_at) return 'merged'
+    return parsed.state === 'closed' ? 'closed' : parsed.state === 'open' ? 'opened' : ''
+  }
+  const endpoint = 'projects/' + encodeURIComponent(remote.projectPath) + '/merge_requests/' + iid
+  const parsed = parseJson(await runCli('glab', ['api', '--hostname', remote.host, endpoint]))
+  const state = typeof parsed?.state === 'string' ? parsed.state : ''
+  return state === 'opened' || state === 'closed' || state === 'merged' ? state : ''
+}
+
+/** A desktop app does not always inherit the PATH that has the CLIs. */
+const CLI_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin']
+
+const cliCache = new Map()
+
+function resolveCli(name) {
+  if (cliCache.has(name)) return cliCache.get(name)
+  const candidates = []
+  for (const dir of String(process.env.PATH ?? '').split(':')) {
+    if (dir) candidates.push(join(dir, name))
+  }
+  for (const dir of CLI_DIRS) candidates.push(join(dir, name))
+  let found = ''
+  for (const candidate of candidates) {
+    try {
+      accessSync(candidate, fsConstants.X_OK)
+      found = candidate
+      break
+    } catch {
+      /* keep looking */
+    }
+  }
+  cliCache.set(name, found)
+  return found
+}
+
+function runCli(name, args) {
+  const bin = resolveCli(name)
+  if (!bin) return Promise.resolve(null)
+  return new Promise((resolvePromise) => {
+    execFile(
+      bin,
+      args,
+      {
+        cwd: homedir(),
+        timeout: NETWORK_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+        env: { ...process.env, GH_PROMPT_DISABLED: '1', GLAB_NO_PROMPT: '1', GIT_TERMINAL_PROMPT: '0' },
+      },
+      (error, stdout) => resolvePromise(error ? null : String(stdout).trim() || null),
+    )
+  })
+}
+
+function parseJson(text) {
+  if (!text) return null
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
 }
 
 

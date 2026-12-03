@@ -554,7 +554,7 @@ window.__ModuleLoader__.load({
         hiddenBlock,
         h('div', { className: 'dsh-sw-foot' },
           h('span', { className: 'dsh-sw-ellipsis' },
-            actionError ? '操作失败：' + actionError : error ? '刷新失败：' + error : '来自会话日志与本地 git')))
+            actionError ? '操作失败：' + actionError : error ? '刷新失败：' + error : '来自会话日志、本地 git 与 glab/gh')))
     }
 
     /* ---------------------------------------------------------------- */
