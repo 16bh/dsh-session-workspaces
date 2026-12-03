@@ -13,6 +13,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
 
     const ENDPOINT = 'session-workspaces/api/state'
+    const HIDDEN_ENDPOINT = 'session-workspaces/api/hidden'
     const REFRESH_MS = 15000
     const STYLE_ID = 'dsh-session-workspaces-style'
     const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
@@ -47,7 +48,7 @@ window.__ModuleLoader__.load({
       '.dsh-sw-ico{flex:0 0 auto;display:inline-flex;color:var(--dsw-alias-label-tertiary)}',
       '.dsh-sw-tag{flex:0 0 auto;padding:0 6px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;color:var(--dsw-alias-label-tertiary);font-size:10px;line-height:15px}',
       '.dsh-sw-tag[data-live=true]{color:var(--dsw-alias-state-success-primary);border-color:var(--dsw-alias-state-success-primary)}',
-      '.dsh-sw-branch{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 6px;border-radius:6px;background:var(--dsw-alias-interactive-bg-accent);color:var(--dsw-alias-label-primary);font-family:' + MONO + ';font-size:11px}',
+      '.dsh-sw-branch{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 6px;border-radius:6px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font-family:' + MONO + ';font-size:11px}',
       '.dsh-sw-mono{font-family:' + MONO + ';font-size:11px}',
       '.dsh-sw-ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}',
       '.dsh-sw-mrs{display:flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0}',
@@ -64,7 +65,13 @@ window.__ModuleLoader__.load({
       '.dsh-sw-remote .dsh-sw-ico{color:inherit}',
       '.dsh-sw-icon-btn{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:20px;height:20px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}',
       '.dsh-sw-icon-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
-      '.dsh-sw-empty{display:flex;flex-direction:column;gap:6px;padding:16px 14px;border:1px dashed var(--dsw-alias-line-default,rgba(0,0,0,0.14));border-radius:10px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:1.5}',
+      '.dsh-sw-hidden{flex:0 0 auto;display:flex;flex-direction:column;gap:4px}',
+      '.dsh-sw-hidden-toggle{display:inline-flex;align-items:center;gap:4px;padding:0;border:0;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:10.5px;cursor:pointer}',
+      '.dsh-sw-hidden-toggle:hover{color:var(--dsw-alias-label-primary)}',
+      '.dsh-sw-hidden-list{display:flex;flex-direction:column;gap:2px;max-height:132px;overflow-y:auto}',
+      '.dsh-sw-hidden-row{display:flex;align-items:center;gap:6px;min-width:0;color:var(--dsw-alias-label-tertiary);font-size:11px}',
+      '.dsh-sw-hidden-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:' + MONO + ';font-size:11px}',
+      '.dsh-sw-empty{display:flex;flex-direction:column;gap:6px;padding:16px 14px;border:1px dashed var(--dsw-alias-border-l2);border-radius:10px;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:1.5}',
       '.dsh-sw-empty-title{color:var(--dsw-alias-label-secondary);font-size:12.5px;font-weight:500}',
       '.dsh-sw-empty-path{word-break:break-all}',
       '.dsh-sw-foot{flex:0 0 auto;display:flex;align-items:center;gap:6px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-tertiary);font-size:10px}',
@@ -115,6 +122,12 @@ window.__ModuleLoader__.load({
       return (mr.kind === 'github' ? '#' : '!') + mr.iid
     }
 
+    /** The config entry the hide button writes: the remote project when known. */
+    function hiddenKeyOf(workspace) {
+      if (workspace && workspace.remote && workspace.remote.projectPath) return workspace.remote.projectPath
+      return (workspace && (workspace.repositoryPath || workspace.path)) || ''
+    }
+
     async function copyText(text) {
       try {
         if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -137,6 +150,21 @@ window.__ModuleLoader__.load({
       } catch {
         return false
       }
+    }
+    /** Hide or restore one workspace; the host rewrites the config file. */
+    async function postHidden(key, hidden) {
+      const response = await fetch(new URL(HIDDEN_ENDPOINT, document.baseURI).href, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ key: key, hidden: hidden }),
+      })
+      const payload = await response.json().catch(function () { return null })
+      if (!response.ok || !payload || payload.ok !== true) {
+        const message = (payload && payload.error && (payload.error.message || payload.error)) || ('HTTP ' + response.status)
+        throw new Error(String(message))
+      }
+      return payload.value
     }
 
     /* ---------------------------------------------------------------- */
@@ -222,6 +250,22 @@ window.__ModuleLoader__.load({
         h('circle', { key: 'a', cx: 12, cy: 12, r: 9 }),
         h('path', { key: 'b', d: 'M12 7.5v5.5' }),
         h('path', { key: 'c', d: 'M12 16.5h.01' }))
+    }
+    function IconEye(props) {
+      return h('svg', iconProps(props),
+        h('path', { key: 'a', d: 'M2.5 12S6 5.8 12 5.8 21.5 12 21.5 12 18 18.2 12 18.2 2.5 12 2.5 12Z' }),
+        h('circle', { key: 'b', cx: 12, cy: 12, r: 2.8 }))
+    }
+
+    function IconEyeOff(props) {
+      return h('svg', iconProps(props),
+        h('path', { key: 'a', d: 'M4.6 8.2C3.3 9.7 2.5 12 2.5 12S6 18.2 12 18.2c1.9 0 3.4-.6 4.7-1.4' }),
+        h('path', { key: 'b', d: 'M9.4 6.2c.8-.2 1.7-.4 2.6-.4 6 0 9.5 6.2 9.5 6.2s-1.1 1.9-2.9 3.5' }),
+        h('path', { key: 'c', d: 'm4 4 16 16' }))
+    }
+
+    function IconChevron(props) {
+      return h('svg', iconProps(props), h('path', { key: 'a', d: 'm8 10 4 4 4-4' }))
     }
 
     /* ---------------------------------------------------------------- */
@@ -365,7 +409,14 @@ window.__ModuleLoader__.load({
           workspace.current ? h('span', { className: 'dsh-sw-tag', 'data-live': true }, '当前') : null,
           workspace.isWorktree && workspace.worktreeName ? h('span', { className: 'dsh-sw-tag' }, '工作树 ' + workspace.worktreeName) : null,
           h('span', { className: 'dsh-sw-spacer' }),
-          h(CopyButton, { text: workspace.path, title: '复制工作区路径' })),
+          h(CopyButton, { text: workspace.path, title: '复制工作区路径' }),
+          h('button', {
+            type: 'button',
+            className: 'dsh-sw-icon-btn',
+            title: '不再展示这个工作区',
+            'aria-label': '不再展示 ' + workspace.name,
+            onClick: function () { props.onHide(workspace) },
+          }, h(IconEyeOff, { size: 12 }))),
 
         h('div', { className: 'dsh-sw-row' },
           h('span', { className: 'dsh-sw-ico' }, h(IconBranch, { size: 12 })),
@@ -373,9 +424,7 @@ window.__ModuleLoader__.load({
           checkoutDiffers(workspace)
             ? h('span', { className: 'dsh-sw-tag', title: '本地检出在此分支' }, '检出 ' + workspace.branch)
             : null,
-          workspace.detached && !workspace.mrBranch ? h('span', { className: 'dsh-sw-tag' }, 'detached') : null,
-          h('span', { className: 'dsh-sw-spacer' }),
-          branchLabel(workspace) ? h(CopyButton, { text: branchLabel(workspace), title: '复制分支名' }) : null),
+          workspace.detached && !workspace.mrBranch ? h('span', { className: 'dsh-sw-tag' }, 'detached') : null),
 
         h('div', { className: 'dsh-sw-row', 'data-dim': true, title: workspace.path },
           h('span', { className: 'dsh-sw-ellipsis dsh-sw-mono' }, workspace.path)),
@@ -409,31 +458,82 @@ window.__ModuleLoader__.load({
       const state = loaded.state
       const value = state.value
       const workspaces = (value && value.workspaces) || []
+      const hidden = (value && value.hidden) || []
       const error = state.phase === 'error' ? state.error : ''
+      const [showHidden, setShowHidden] = React.useState(false)
+      const [actionError, setActionError] = React.useState('')
+
+      const setWorkspaceHidden = React.useCallback(function (key, next) {
+        if (!key) return
+        setActionError('')
+        postHidden(key, next).then(function () {
+          loaded.reload()
+        }).catch(function (failure) {
+          setActionError(String((failure && failure.message) || failure))
+        })
+      }, [loaded.reload])
 
       let body
       if (!workspaces.length) {
         const loading = state.phase === 'loading' && !value
         const gitMissing = Boolean(value) && value.gitAvailable === false
+        const allHidden = Boolean(value) && hidden.length > 0
         body = h('div', { className: 'dsh-sw-empty' },
           h('span', { className: 'dsh-sw-empty-title' },
-            loading ? '正在定位工作区…' : gitMissing ? '本机没有可用的 git' : '这个会话没有涉及 git 仓库'),
+            loading ? '正在定位工作区…' : allHidden ? '工作区都已隐藏' : gitMissing ? '本机没有可用的 git' : '这个会话没有涉及 git 仓库'),
           loading
             ? null
             : h('span', null,
-              gitMissing
-                ? '安装 git 后刷新即可看到分支与 MR。'
-                : (value && value.cwd ? '会话工作目录不在任何 git 仓库里。' : '还没有读取到会话的工作目录。')),
-          !loading && value && value.cwd
+              allHidden
+                ? '在下方「已隐藏」里可以恢复。'
+                : gitMissing
+                  ? '安装 git 后刷新即可看到分支与 MR。'
+                  : (value && value.cwd ? '会话工作目录不在任何 git 仓库里。' : '还没有读取到会话的工作目录。')),
+          !loading && !allHidden && value && value.cwd
             ? h('span', { className: 'dsh-sw-empty-path dsh-sw-mono' }, value.cwd)
             : null)
       } else {
         // Every workspace is a card of its own: the pane scrolls, and the cards
         // need no switcher to stay readable at the column's width.
         body = workspaces.map(function (workspace) {
-          return h(WorkspaceCard, { key: workspace.id, workspace: workspace })
+          return h(WorkspaceCard, {
+            key: workspace.id,
+            workspace: workspace,
+            onHide: function (item) { setWorkspaceHidden(hiddenKeyOf(item), true) },
+          })
         })
       }
+
+      // Hidden entries are listed on demand: restoring one is the only way back,
+      // and it must stay reachable even when every workspace is hidden.
+      const hiddenBlock = hidden.length
+        ? h('div', { className: 'dsh-sw-hidden' },
+          h('button', {
+            type: 'button',
+            className: 'dsh-sw-hidden-toggle',
+            title: showHidden ? '收起已隐藏的工作区' : '展开已隐藏的工作区',
+            onClick: function () { setShowHidden(!showHidden) },
+          },
+            h(IconEyeOff, { size: 11 }),
+            h('span', null, '已隐藏 ' + hidden.length + ' 个'),
+            h('span', {
+              className: 'dsh-sw-ico',
+              style: { transform: showHidden ? 'rotate(180deg)' : 'none', transition: 'transform .12s ease' },
+            }, h(IconChevron, { size: 11 }))),
+          showHidden
+            ? h('div', { className: 'dsh-sw-hidden-list' }, hidden.map(function (entry) {
+              return h('div', { className: 'dsh-sw-hidden-row', key: entry.key },
+                h('span', { className: 'dsh-sw-hidden-name', title: entry.key }, entry.name),
+                h('button', {
+                  type: 'button',
+                  className: 'dsh-sw-icon-btn',
+                  title: '恢复显示',
+                  'aria-label': '恢复显示 ' + entry.name,
+                  onClick: function () { setWorkspaceHidden(entry.key, false) },
+                }, h(IconEye, { size: 12 })))
+            }))
+            : null)
+        : null
 
       return h('div', { className: 'dsh-sw-side' },
         h('div', { className: 'dsh-sw-head' },
@@ -441,7 +541,7 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dsh-sw-count' },
             workspaces.length
               ? workspaces.length + ' 个'
-              : (value && value.cwd && baseName(value.cwd)) || ''),
+              : (value && value.cwd && !hidden.length && baseName(value.cwd)) || ''),
           h('span', { className: 'dsh-sw-spacer' }),
           h('button', {
             type: 'button',
@@ -451,8 +551,10 @@ window.__ModuleLoader__.load({
             onClick: function () { loaded.reload() },
           }, h(IconRefresh, { size: 12 }))),
         h('div', { className: 'dsh-sw-body' }, body),
+        hiddenBlock,
         h('div', { className: 'dsh-sw-foot' },
-          h('span', { className: 'dsh-sw-ellipsis' }, error ? '刷新失败：' + error : '来自会话日志与本地 git')))
+          h('span', { className: 'dsh-sw-ellipsis' },
+            actionError ? '操作失败：' + actionError : error ? '刷新失败：' + error : '来自会话日志与本地 git')))
     }
 
     /* ---------------------------------------------------------------- */
@@ -494,13 +596,16 @@ window.__ModuleLoader__.load({
         showDot = workspaces.some(function (workspace) { return workspace.mrs && workspace.mrs.length })
       }
 
+      const hiddenCount = (value && value.hidden && value.hidden.length) || 0
       const tip = workspaces.length === 1
         ? '工作区：' + workspaces[0].name + ' · ' + branchLabel(workspaces[0])
         : workspaces.length
           ? '工作区：' + workspaceSummary(workspaces)
           : (state.phase === 'error'
             ? state.error
-            : (value && value.cwd ? '工作区：' + value.cwd + '（非 Git）' : '本会话涉及的工作区'))
+            : hiddenCount
+              ? '工作区：已隐藏 ' + hiddenCount + ' 个'
+              : (value && value.cwd ? '工作区：' + value.cwd + '（非 Git）' : '本会话涉及的工作区'))
 
       // The host draws the column; the chip only asks it to show this plugin's tab.
       return h('button', {

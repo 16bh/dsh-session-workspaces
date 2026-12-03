@@ -9,13 +9,18 @@
  * The client half renders that answer in the conversation header.
  */
 import { execFile } from 'node:child_process'
-import { existsSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
 export const name = 'dsh-session-workspaces'
 export const inject = ['webServer', 'sessions', 'connection']
 
 const ROUTE_PATH = '/session-workspaces/api/state'
+const HIDDEN_ROUTE_PATH = '/session-workspaces/api/hidden'
+const CONFIG_DIR = process.env.DSH_SESSION_WORKSPACES_DIR?.trim() || join(homedir(), '.dsh', 'session-workspaces')
+const CONFIG_PATH = join(CONFIG_DIR, 'config.json')
+const MAX_BODY_BYTES = 8 * 1024
 const CACHE_TTL_MS = 20_000
 const MAX_CACHE_ENTRIES = 24
 const MAX_CANDIDATES = 24
@@ -76,6 +81,12 @@ export function apply(ctx) {
     kind: 'exact',
     path: ROUTE_PATH,
     handler: (req, res) => handleRequest(ctx, cache, req, res),
+  }))
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: HIDDEN_ROUTE_PATH,
+    handler: (req, res) => handleHiddenRequest(ctx, cache, req, res),
   }))
 }
 
@@ -168,6 +179,142 @@ function failure(code, message) {
 }
 
 /* ------------------------------------------------------------------ */
+/* hidden workspaces                                                   */
+/* ------------------------------------------------------------------ */
+
+/**
+ * A workspace can be kept out of the panel even though the session touched it:
+ * a repository the session only brushed past is noise next to the one it is
+ * working in. The list lives in the plugin's own config file, so the panel's
+ * hide button and a hand-edited JSON share one source of truth.
+ */
+async function handleHiddenRequest(ctx, cache, req, res) {
+  let admitted = false
+  try {
+    admitted = isAdmitted(ctx, req)
+  } catch (error) {
+    return sendJson(res, 500, failure('admission_unavailable', String(error?.message ?? error)))
+  }
+  if (!admitted) return sendJson(res, 403, failure('forbidden', '这个接口仅对本机 DSH 界面开放'))
+
+  if (req.method !== 'POST') {
+    return sendJson(res, 405, failure('method_not_allowed', '仅支持 POST'))
+  }
+
+  let body
+  try {
+    body = await readJsonBody(req)
+  } catch {
+    return sendJson(res, 400, failure('bad_request', '请求体不是合法 JSON'))
+  }
+
+  const key = typeof body?.key === 'string' ? body.key.trim() : ''
+  if (!key) return sendJson(res, 400, failure('bad_request', '缺少 key'))
+  if (typeof body?.hidden !== 'boolean') return sendJson(res, 400, failure('bad_request', '缺少 hidden'))
+
+  const current = readHidden()
+  const next = body.hidden
+    ? (current.includes(key) ? current : current.concat(key))
+    : current.filter((entry) => entry !== key)
+
+  try {
+    writeHidden(next)
+  } catch (error) {
+    return sendJson(res, 500, failure('write_failed', String(error?.message ?? error)))
+  }
+
+  // Every cached answer was filtered with the previous list.
+  cache.clear()
+  sendJson(res, 200, { ok: true, value: { hidden: next } })
+}
+
+function readJsonBody(req) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let body = ''
+    let settled = false
+    // Settle once, and keep reading: destroying the request would take the
+    // 400 down with the socket.
+    const settle = (fn, value) => {
+      if (settled) return
+      settled = true
+      fn(value)
+    }
+    req.setEncoding('utf8')
+    req.on('data', (chunk) => {
+      if (settled) return
+      body += chunk
+      if (body.length > MAX_BODY_BYTES) settle(rejectPromise, new Error('body too large'))
+    })
+    req.on('end', () => {
+      if (settled) return
+      try {
+        settle(resolvePromise, JSON.parse(body || '{}'))
+      } catch (error) {
+        settle(rejectPromise, error)
+      }
+    })
+    req.on('error', (error) => settle(rejectPromise, error))
+  })
+}
+
+/** Entries may name a workspace by its name, its path, or its remote project path. */
+function readHidden() {
+  let parsed = null
+  try {
+    parsed = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'))
+  } catch {
+    return []
+  }
+  const list = Array.isArray(parsed?.hidden) ? parsed.hidden : []
+  const seen = new Set()
+  const hidden = []
+  for (const entry of list) {
+    if (typeof entry !== 'string') continue
+    const key = entry.trim()
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    hidden.push(key)
+  }
+  return hidden
+}
+
+function writeHidden(hidden) {
+  mkdirSync(CONFIG_DIR, { recursive: true })
+  const temp = CONFIG_PATH + '.tmp'
+  writeFileSync(temp, JSON.stringify({ hidden }, null, 2) + '\n', 'utf8')
+  renameSync(temp, CONFIG_PATH)
+}
+
+function normalizeKey(value) {
+  return String(value).trim().replace(/^~(?=\/|$)/, homedir()).replace(/\/+$/, '')
+}
+
+function identityKeys(workspace) {
+  const keys = [
+    workspace.name,
+    workspace.path,
+    workspace.repositoryPath,
+    basename(workspace.path),
+    workspace.repositoryPath ? basename(workspace.repositoryPath) : '',
+  ]
+  if (workspace.remote) {
+    keys.push(workspace.remote.projectPath, workspace.remote.host + '/' + workspace.remote.projectPath)
+  }
+  return keys.filter(Boolean).map(normalizeKey)
+}
+
+function isHidden(workspace, hidden) {
+  if (!hidden.length) return false
+  const keys = identityKeys(workspace)
+  return hidden.some((entry) => keys.includes(normalizeKey(entry)))
+}
+
+/** `name` is what the panel shows; `key` is the entry to drop when restoring. */
+function describeHiddenEntry(key) {
+  return { key, name: basename(normalizeKey(key)) || key }
+}
+
+/* ------------------------------------------------------------------ */
 /* session inspection                                                  */
 /* ------------------------------------------------------------------ */
 
@@ -252,12 +399,16 @@ async function inspectSession(session) {
   const kept = dropSupersededCheckouts(workspaces)
   disambiguateNames(kept)
 
+  const hidden = readHidden()
+  const visible = hidden.length ? kept.filter((workspace) => !isHidden(workspace, hidden)) : kept
+
   return {
     sessionId: session.id ?? '',
     cwd: activeCwd || headerCwd || '',
     gitAvailable,
     generatedAt: Date.now(),
-    workspaces: kept,
+    workspaces: visible,
+    hidden: hidden.map((key) => describeHiddenEntry(key)),
   }
 }
 

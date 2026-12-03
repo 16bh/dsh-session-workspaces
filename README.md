@@ -22,10 +22,11 @@ dsh-session-workspaces 把这件事做成常驻信息：
 
 - **头部 chip**：一个工作区显示 `分支图标 + 仓库名 | 分支`，多个显示 `2 个工作区 | 2 个分支`，有 MR 时带一个小圆点。
 - **右侧栏面板**，一个工作区一张卡片：当前分支、检出路径（一键复制）、远端地址（整行是链接）、MR 按钮。
+- **不想看的仓库可以收起来**：卡片上的眼睛按钮把整个工作区从面板里隐藏，底部「已隐藏」可以逐条恢复（见下文）。
 - **分支是「会话在干活的那一支」**：有 MR 时取 MR 的源分支；本地检出还停在 master 时，后面补一个灰色的 `检出 master` 提示，不会让你误以为分支不对。
 - **MR 是卡片上唯一的动作**：已有 MR 就显示实心按钮（`#128` / `!34`），没有 MR 才显示虚线边框的 `新建 MR`，两者互斥。
 - **同一个仓库的两个检出只显示一个**：组内有检出在工作分支上时，只留那个，master/main 的主检出不再单列（见下节）。
-- **只读**：插件只读会话日志、跑 `git` 查询，不改仓库、不发请求。
+- **不碰仓库**：只读会话日志、跑 `git` 查询；唯一的写操作是把「隐藏了哪些工作区」记到自己的配置文件里。
 - 浅色 / 深色主题，中英文界面。
 
 ## 安装
@@ -79,7 +80,7 @@ dsh plugin --profile desktop add link:/path/to/dsh-session-workspaces
 - **没有 git 工作区**：chip 显示 `目录名 | 非 Git`，标签页里给出说明与当前工作目录。
 - **去重**：同一个仓库既有工作分支检出又有 master/main 检出时，只展示工作分支那一个（见下节）。
 - **MR 与建 MR 入口互斥**：已有 MR 的卡片上不会再出现建 MR 的入口——两个链接做同一件事，只会让人多选一次。卡片上也没有「打开分支」「仓库首页」这类次要按钮：远端地址那行本身就是链接。
-- 卡片内：复制路径 / 复制分支、右上角刷新；底部注明数据来源，刷新失败时显示原因。
+- 卡片内：复制路径、右上角刷新；分支只展示、不提供复制按钮。底部注明数据来源，刷新失败时显示原因。
 - 所有外链都是 `target=_blank` + `rel="noreferrer noopener"`。
 
 ## 同一个仓库的两个检出只显示一个
@@ -92,6 +93,18 @@ dsh plugin --profile desktop add link:/path/to/dsh-session-workspaces
 - **会话当前所在的那个检出永远不会被丢掉**，即使它停在 master；组内全是 master/main 时原样返回，所以两个同名 master 克隆都会显示。
 
 去重在命名消歧之前完成，否则两个同名检出会先被加上父目录前缀，反而认不出是同一个仓库。
+
+## 隐藏不相关的工作区
+
+一个会话里常常混着真正在改的仓库和只是顺带看一眼的仓库。卡片上的眼睛按钮把整个工作区收起来，面板底部随即出现一行折叠的「已隐藏 N 个」——展开能看到被隐藏的条目，逐条点回来。
+
+隐藏记录是**全局的**，存在 `~/.dsh/session-workspaces/config.json`（目录可用环境变量 `DSH_SESSION_WORKSPACES_DIR` 覆盖）：
+
+```json
+{ "hidden": ["ott/ott-skills", "go-ott", "/Users/<user>/project/scratch"] }
+```
+
+每一项可以是远端项目路径（`ott/ott-skills`）、`<host>/<projectPath>`、绝对路径，或者仓库目录名；工作区命中其中任意一项就被隐藏，所以手写和面板按钮写的是同一份东西。开头的 `~` 会展开，写坏文件时按「什么都没隐藏」处理，面板不会变空。
 
 ## 工作区是怎么找出来的
 
@@ -106,13 +119,16 @@ dsh plugin --profile desktop add link:/path/to/dsh-session-workspaces
 
 ## 接口
 
-宿主注册一个只读路由：
+宿主注册两个路由：
 
 ```
-GET /session-workspaces/api/state?sessionId=<id>
+GET  /session-workspaces/api/state?sessionId=<id>
+POST /session-workspaces/api/hidden      body: {"key": "ott/ott-skills", "hidden": true}
 ```
 
-成功返回 `{ ok: true, value: { ... } }`，失败返回 `{ ok: false, error: { code, message } }`（例如会话不存在返回 404 `not_found`）。响应按 `sessionId + session.seq` 缓存。
+GET 成功返回 `{ ok: true, value: { ... } }`，失败返回 `{ ok: false, error: { code, message } }`（例如会话不存在返回 404 `not_found`）。响应按 `sessionId + session.seq` 缓存。
+
+POST 把 `key` 加进或移出隐藏列表，返回 `{ ok: true, value: { hidden: [...] } }`；它只写配置文件，不碰任何仓库。
 
 ## 它是怎么挂上去的
 

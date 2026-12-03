@@ -22,10 +22,11 @@ dsh-session-workspaces keeps that information where you cannot miss it:
 
 - **Header chip**: a single workspace reads `branch icon + repo name | branch`; several read `2 workspaces | 2 branches`, with a small dot when any of them has a merge request.
 - **Right-sidebar panel**, one card per workspace: current branch, checkout path (one-click copy), remote address (the whole line is a link), MR button.
+- **Noise can be hidden**: an eye button on a card hides that workspace from the panel, and the collapsed `hidden` row at the bottom restores it (see below).
 - **The branch is the one the session works on**: when a merge request exists, its source branch is shown; if the local checkout still sits on master, a grey `checkout master` tag follows, so the mismatch is explicit instead of confusing.
 - **The MR is the only action on a card**: an existing MR is a filled button (`#128` / `!34`); only when there is none do you get the dashed `New MR` fallback. The two are mutually exclusive.
 - **One card per repository, not per checkout**: when the repository also has a working-branch checkout, only that one is shown (see below).
-- **Read-only**: the plugin reads the session log and runs `git` queries; it never modifies a repository and never calls out on its own.
+- **Hands off your repositories**: it reads the session log and runs `git` queries; the only thing it writes is its own hide list.
 - Light and dark themes, Chinese and English UI.
 
 ## Install
@@ -79,7 +80,7 @@ The top level also carries `cwd`, `gitAvailable` and `generatedAt`.
 - **No git workspace**: the chip reads `directory name | not git`, and the panel explains the situation and shows the current working directory.
 - **De-duplication**: when one repository has both a working-branch checkout and a master/main checkout, only the working one is shown (next section).
 - **MR and "new MR" never coexist**: a card that already has an MR does not also offer the create link — two links doing the same thing only make the reader choose. Nor are there secondary "open branch" / "repository home" buttons: the remote address line is the link.
-- **On a card**: copy path, copy branch, refresh in the corner; the footer states where the data comes from and shows the reason when a refresh fails.
+- **On a card**: copy path, refresh in the corner; the branch is displayed but has no copy button. The footer states where the data comes from and shows the reason when a refresh fails.
 - Every external link uses `target=_blank` and `rel="noreferrer noopener"`.
 
 ## One card per repository
@@ -92,6 +93,18 @@ A project often has two checkouts side by side: the dev one you actually work in
 - **The checkout the session is currently in is never dropped**, even when it sits on master; a group where every checkout sits on master/main is returned unchanged, so two same-named master clones still show both.
 
 De-duplication runs before name disambiguation — otherwise the two same-named checkouts would first be prefixed with their parent directories and no longer look like the same repository.
+
+## Hiding a workspace
+
+A session often mixes the repository you are actually changing with ones you merely peeked at. The eye button on a card hides that workspace; a collapsed `N hidden` row then appears at the bottom of the panel, which expands to list the hidden entries and to restore any of them.
+
+The hide list is **global** and lives in `~/.dsh/session-workspaces/config.json` (override the directory with `DSH_SESSION_WORKSPACES_DIR`):
+
+```json
+{ "hidden": ["ott/ott-skills", "go-ott", "/Users/<user>/project/scratch"] }
+```
+
+An entry may be a remote project path (`ott/ott-skills`), `<host>/<projectPath>`, an absolute path, or a repository directory name; a workspace is hidden when any entry matches, so hand-editing and the panel button write the same thing. A leading `~` is expanded, and a broken file is treated as "nothing hidden" instead of emptying the panel.
 
 ## How workspaces are discovered
 
@@ -106,13 +119,16 @@ A directory that was only looked at with `git -C <dir> log` — never entered, n
 
 ## HTTP route
 
-The host registers one read-only route:
+The host registers two routes:
 
 ```
-GET /session-workspaces/api/state?sessionId=<id>
+GET  /session-workspaces/api/state?sessionId=<id>
+POST /session-workspaces/api/hidden      body: {"key": "ott/ott-skills", "hidden": true}
 ```
 
-On success it returns `{ ok: true, value: { ... } }`; on failure `{ ok: false, error: { code, message } }` (an unknown session is a 404 `not_found`). Responses are cached per `sessionId + session.seq`.
+GET returns `{ ok: true, value: { ... } }` on success and `{ ok: false, error: { code, message } }` on failure (an unknown session is a 404 `not_found`). Responses are cached per `sessionId + session.seq`.
+
+POST adds or removes `key` from the hide list and returns `{ ok: true, value: { hidden: [...] } }`; it only writes the config file and never touches a repository.
 
 ## How it is wired
 
