@@ -347,6 +347,9 @@ async function inspectSession(session) {
   let scanBudget = MAX_SCAN_CHARS
   let hitIndex = 0
   const mrHits = []
+  // The checkouts DSH itself created for this session: everything else the
+  // session touched is context, these are the workspace the session runs in.
+  const sessionWorkspaces = new Set()
 
   for (const event of events) {
     const type = event?.type
@@ -360,6 +363,7 @@ async function inspectSession(session) {
       continue
     }
     if (type === 'plugin:worktree/created') {
+      if (typeof data?.path === 'string' && data.path) sessionWorkspaces.add(safeRealpath(data.path))
       addCandidate(data?.path, 'worktree')
       addCandidate(data?.repositoryRoot, 'worktree')
       continue
@@ -397,11 +401,11 @@ async function inspectSession(session) {
 
   const activeRoot = activeCwd ? safeRealpath(activeCwd) : ''
   const workspaces = await Promise.all(
-    [...groups.values()].map((group) => describeWorkspace(group, mrHits, activeRoot)),
+    [...groups.values()].map((group) => describeWorkspace(group, mrHits, activeRoot, sessionWorkspaces)),
   )
   // Both helpers return what they kept: dropping a checkout builds a new array,
   // so its result has to be the one returned, not the array passed in.
-  const matched = dropMismatchedMergeRequestCheckouts(dropSupersededCheckouts(workspaces))
+  const matched = preferSessionWorkspace(dropSupersededCheckouts(workspaces))
   disambiguateNames(matched)
 
   const hidden = readHidden()
@@ -417,7 +421,7 @@ async function inspectSession(session) {
   }
 }
 
-async function describeWorkspace(group, mrHits, activeRoot) {
+async function describeWorkspace(group, mrHits, activeRoot, sessionWorkspaces) {
   const [branchName, headCommit, originUrl, remotes, gitDir, commonDir] = await Promise.all([
     git(['rev-parse', '--abbrev-ref', 'HEAD'], group.path),
     git(['rev-parse', '--short', 'HEAD'], group.path),
@@ -469,6 +473,8 @@ async function describeWorkspace(group, mrHits, activeRoot) {
     mrCreateUrl: remote ? buildMrCreateUrl(remote, displayBranch) : '',
     mrs,
     current: Boolean(activeRoot) && activeRoot === group.path,
+    // group.path is already a realpath, matching the recorded worktree paths.
+    sessionWorkspace: Boolean(sessionWorkspaces?.has(group.path)),
   }
 }
 
@@ -856,13 +862,16 @@ function dropSupersededCheckouts(workspaces) {
 
 /**
  * The merge request's source branch is resolved per checkout, so several
- * checkouts of one repository can advertise the same one: the branch lives in
- * whichever checkout sits on it, and the ones that only brushed past the
- * repository would otherwise read as a second workspace working on that same
- * request. Keep the checkout whose own branch is the one the request came from;
- * if no checkout is on it, the branch is context here and both stay.
+ * checkouts of one repository can advertise the same one, and the panel would
+ * show them all as workspaces working on that same request.
+ *
+ * This is a plugin for DSH sessions, so the workspace DSH created for the
+ * session wins: it is the one the session runs in, and the checkout the work
+ * happens to be parked in elsewhere is context. Without one, the checkout
+ * sitting on the request's own branch is kept; with neither, the branch is
+ * context here and they all stay.
  */
-function dropMismatchedMergeRequestCheckouts(workspaces) {
+function preferSessionWorkspace(workspaces) {
   const groups = new Map()
   for (const workspace of workspaces) {
     if (!workspace.mrBranch) continue
@@ -875,10 +884,13 @@ function dropMismatchedMergeRequestCheckouts(workspaces) {
   const dropped = new Set()
   for (const group of groups.values()) {
     if (group.length < 2) continue
-    const onBranch = group.filter((workspace) => checkoutBranch(workspace) === workspace.mrBranch)
-    if (!onBranch.length) continue
+    const own = group.filter((workspace) => workspace.sessionWorkspace)
+    const keep = own.length
+      ? own
+      : group.filter((workspace) => checkoutBranch(workspace) === workspace.mrBranch)
+    if (!keep.length) continue
     for (const workspace of group) {
-      if (!onBranch.includes(workspace)) dropped.add(workspace)
+      if (!keep.includes(workspace)) dropped.add(workspace)
     }
   }
   if (!dropped.size) return workspaces

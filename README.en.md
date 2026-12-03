@@ -69,6 +69,7 @@ The host half (`index.js`) collects every working directory mentioned in the ses
 | `mrCreateUrl` | Deep link that opens a new MR with `source_branch` prefilled |
 | `mrs` | MR links found in the session log, de-duplicated by `iid` |
 | `current` | Whether this is the session's current working directory |
+| `sessionWorkspace` | Whether DSH created this checkout for the session (from the worktree-created record in the log); kept in preference to others when de-duplicating |
 | `cwds` / `sources` | Matching working directories and where they were found |
 
 The top level also carries `cwd`, `gitAvailable` and `generatedAt`.
@@ -78,7 +79,7 @@ The top level also carries `cwd`, `gitAvailable` and `generatedAt`.
 - **Opening it**: clicking the header chip asks the host to expand this plugin's tab in the right sidebar; clicking again only refocuses the already-open tab (there is exactly one). The tab stays mounted, so switching away and back keeps scroll position and refresh state.
 - **Several workspaces**: cards stack vertically, and any workspace with an MR carries a dot; no extra switcher is needed.
 - **No git workspace**: the chip reads `directory name | not git`, and the panel explains the situation and shows the current working directory.
-- **De-duplication**: several checkouts of one repository collapse into one — a master/main copy gives way to the working branch, and checkouts aimed at the same merge request give way to the one actually sitting on its branch (next section).
+- **De-duplication**: several checkouts of one repository collapse into one — a master/main copy gives way to the working branch, and checkouts aimed at the same merge request give way to the one DSH created for the session (next section).
 - **MR and "new MR" never coexist**: a card that already has an MR does not also offer the create link — two links doing the same thing only make the reader choose. Nor are there secondary "open branch" / "repository home" buttons: the remote address line is the link.
 - **On a card**: copy path, refresh in the corner; the branch is displayed but has no copy button. The footer states where the data comes from and shows the reason when a refresh fails.
 - Every external link uses `target=_blank` and `rel="noreferrer noopener"`.
@@ -91,7 +92,7 @@ A project often has two checkouts side by side: the dev one you actually work in
 - **When any checkout in the group sits off master/main** (a dev branch, a feature branch, a `codex/*` branch, a detached worktree — the name does not matter), the other checkouts that sit on master/main are dropped: they were the starting point, not the workspace.
 - **Membership follows the branch the checkout sits on, not the branch the card displays**: a master checkout carrying a merge request displays that merge request's source branch, and judging it by the displayed branch would stop it from looking like master, leaving it beside the worktree of that same branch.
 - **The checkout the session is currently in is not dropped**, even when it sits on master; a group where every checkout sits on master/main is returned unchanged, so two same-named master clones still show both.
-- **Checkouts aimed at the same merge request collapse too**: the source branch is resolved per checkout, so a checkout that merely passed through the repository gets the same branch written on it and reads as a second workspace working on that same request. When one checkout in the group sits on that branch, the others are dropped — this rule ignores "currently in", because a session directory that is not on the branch is not where the work is; when none of them sits on it, the branch is only context and they all stay.
+- **Checkouts aimed at the same merge request collapse too**: the source branch is resolved per checkout, so a checkout that merely passed through the repository gets the same branch written on it and reads as a second workspace working on that same request. This is the DSH panel, so **the checkout DSH created for the session wins** — that is where the session runs, and work parked in another checkout is context. A session without a checkout of its own (older sessions, no worktree) falls back to the one sitting on that branch; with neither, the branch is only context and they all stay.
 
 De-duplication runs before name disambiguation — otherwise the two same-named checkouts would first be prefixed with their parent directories and no longer look like the same repository.
 
