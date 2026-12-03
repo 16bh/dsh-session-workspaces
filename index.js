@@ -59,9 +59,6 @@ const CD_TARGET = /(?<![\w./-])cd\s+("([^"]+)"|'([^']+)'|([^\s;&|()]+))/g
 /** Branches that are never the source branch of a merge request. */
 const DEFAULT_BRANCH = /^(?:master|main|develop|dev|trunk|HEAD)$/
 
-/** The working branch: its checkout already says what the repository is. */
-const DEV_BRANCH = /^(?:dev|develop|development)(?:[-_/].*)?$/i
-
 /** The branch a duplicate checkout of the same repository usually sits on. */
 const CANONICAL_BRANCH = /^(?:master|main)$/i
 
@@ -590,15 +587,17 @@ function dropSupersededCheckouts(workspaces) {
   const dropped = new Set()
   for (const group of groups.values()) {
     if (group.length < 2) continue
-    const surplus = group.filter((workspace) => !workspace.current && CANONICAL_BRANCH.test(checkoutBranch(workspace)))
-    if (!surplus.length) continue
-    // The session moved on to another checkout of the same repository — a
-    // worktree, a feature clone: the master/main copies it started in are
-    // context, not workspaces.
-    const movedOn = group.some((workspace) => workspace.current && !CANONICAL_BRANCH.test(checkoutBranch(workspace)))
-    // Otherwise only an explicit dev checkout supersedes them.
-    if (!movedOn && !group.some((workspace) => DEV_BRANCH.test(checkoutBranch(workspace)))) continue
-    for (const workspace of surplus) dropped.add(workspace)
+    // A checkout on a working branch — a dev branch, a feature branch, a
+    // detached worktree — says what the repository is. The master/main copies
+    // the session started from are its context, not workspaces of their own,
+    // whatever that work branch happens to be called.
+    const working = group.some((workspace) => !CANONICAL_BRANCH.test(checkoutBranch(workspace)))
+    if (!working) continue
+    for (const workspace of group) {
+      if (workspace.current) continue
+      if (!CANONICAL_BRANCH.test(checkoutBranch(workspace))) continue
+      dropped.add(workspace)
+    }
   }
   if (!dropped.size) return workspaces
   return workspaces.filter((workspace) => !dropped.has(workspace))
