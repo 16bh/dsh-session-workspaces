@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-workspaces",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "在会话头部显示这个会话碰过的每个工作区、它的当前分支与 MR 链接；点开是右侧栏里的工作区面板。",
   "keywords": [
