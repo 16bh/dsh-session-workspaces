@@ -72,8 +72,8 @@ const CANONICAL_BRANCH = /^(?:master|main)$/i
 const SYSTEM_PATH = /^(?:\/(?:usr|opt|bin|sbin|etc|tmp|var\/folders|private\/var|private\/tmp|nix|Library|Applications)(?:\/|$)|.*\/node_modules(?:\/|$))/
 
 const URL_PATTERN = /https?:\/\/[^\s"'<>()\[\]{}|]+/g
-const GITLAB_MR_PATTERN = /\/-\/merge_requests\/(\d+)(?:[/?#]|$)/
-const GITHUB_PR_PATTERN = /\/pull\/(\d+)(?:[/?#]|$)/
+const GITLAB_MR_PATTERN = /\/-\/merge_requests\/(\d+)(?!\d)/
+const GITHUB_PR_PATTERN = /\/pull\/(\d+)(?!\d)/
 
 export function apply(ctx) {
   const cache = new Map()
@@ -448,13 +448,20 @@ async function describeWorkspace(group, mrHits, activeRoot, sessionWorkspaces) {
   const branch = detached ? '' : branchName
   const remote = parseRemote(remoteUrl)
   const allMrs = associateMergeRequests(mrHits, remote)
-  // The checkout usually sits on its own branch (master), while the work the
-  // session did lives on the merge request's source branch: show that one.
-  // A closed merge request still names the branch the session worked on, so
-  // the branch is resolved from every hit and only the links are filtered.
-  const mrBranch = await resolveMergeRequestBranch(group.path, remote, allMrs)
-  const mrs = await dropClosedMergeRequests(allMrs, remote)
-  const displayBranch = mrBranch || branch
+  // One repository, several branches: a session that worked on a service and a
+  // job opens a merge request per branch. Each request therefore carries the
+  // branch it was opened from instead of standing in for the whole workspace,
+  // and a closed request still names its branch even though its link is gone.
+  const mrsWithBranch = await attachMergeRequestBranches(group.path, remote, allMrs)
+  const mrs = await annotateMergeRequests(mrsWithBranch, remote)
+  const branches = listBranches(branch, mrsWithBranch)
+  // Answered separately from `branches`: the checkout sits on one of these on
+  // someone's machine and on another of them elsewhere, so de-duplication has
+  // to compare the requests' branches, never the checkout's.
+  const mrBranchNames = listBranches('', mrsWithBranch)
+  // A new request can only start from a branch this checkout has, so the link
+  // follows the checkout rather than a source branch that may not exist here.
+  const fromBranch = branch || branches[0] || ''
 
   return {
     id: group.path,
@@ -466,11 +473,12 @@ async function describeWorkspace(group, mrHits, activeRoot, sessionWorkspaces) {
     cwds: group.cwds,
     sources: [...group.sources],
     branch,
-    mrBranch,
+    branches,
+    mrBranches: mrBranchNames,
     detached,
     commit: detached ? (headCommit ?? '') : '',
     remote,
-    mrCreateUrl: remote ? buildMrCreateUrl(remote, displayBranch) : '',
+    mrCreateUrl: remote ? buildMrCreateUrl(remote, fromBranch) : '',
     mrs,
     current: Boolean(activeRoot) && activeRoot === group.path,
     // group.path is already a realpath, matching the recorded worktree paths.
@@ -506,17 +514,21 @@ function matchesRemote(url, remote) {
 const mrStateCache = new Map()
 
 /**
- * Closed merge requests are dropped before the panel sees them: the link is
- * dead, and the workspace is better described by the entry that opens a new
- * one. The state comes from the platform CLI (glab / gh), which already holds
- * the user's credentials, so the plugin never stores a token of its own. When
- * neither CLI is installed nor the platform answers, the state stays unknown
- * and the link is kept — an unreachable API must not hide real work.
+ * Attach each merge request's state and drop the closed ones: the link is dead,
+ * and the workspace is better described by the entry that opens a new one. The
+ * state comes from the platform CLI (glab / gh), which already holds the user's
+ * credentials, so the plugin never stores a token of its own. When neither CLI
+ * is installed nor the platform answers, the state stays unknown and the link
+ * is kept — an unreachable API must not hide real work, and the panel must not
+ * claim a merge request is open when it merely cannot tell.
  */
-async function dropClosedMergeRequests(mrs, remote) {
-  if (!mrs.length || !remote) return mrs
+async function annotateMergeRequests(mrs, remote) {
+  if (!mrs.length) return mrs
+  if (!remote) return mrs.map((mr) => ({ ...mr, state: '' }))
   const states = await Promise.all(mrs.map((mr) => mergeRequestState(remote, mr.iid)))
-  return mrs.filter((_, index) => states[index] !== 'closed')
+  return mrs
+    .map((mr, index) => ({ ...mr, state: states[index] || '' }))
+    .filter((mr) => mr.state !== 'closed')
 }
 
 async function mergeRequestState(remote, iid) {
@@ -540,6 +552,8 @@ async function readMergeRequestState(remote, iid) {
   const endpoint = 'projects/' + encodeURIComponent(remote.projectPath) + '/merge_requests/' + iid
   const parsed = parseJson(await runCli('glab', ['api', '--hostname', remote.host, endpoint]))
   const state = typeof parsed?.state === 'string' ? parsed.state : ''
+  // "locked" is GitLab's merged-and-discussion-locked, not a third outcome.
+  if (state === 'locked') return 'merged'
   return state === 'opened' || state === 'closed' || state === 'merged' ? state : ''
 }
 
@@ -604,25 +618,47 @@ function parseJson(text) {
 const remoteCache = new Map()
 
 /**
- * The branch a merge request was opened from, so the panel can show the work
- * the session actually did instead of the branch its checkout happens to sit
- * on. GitLab publishes `refs/merge-requests/<iid>/head`, GitHub
- * `refs/pull/<iid>/head`; that commit is then looked up among the repository
- * branches. Best effort: an unreachable remote simply yields '' and the
- * checkout branch stays on screen.
+ * The branch each merge request was opened from. A session can run a service
+ * and a job side by side, one branch per piece of work, so every request names
+ * its own branch rather than one of them standing in for the repository.
+ * GitLab publishes `refs/merge-requests/<iid>/head`, GitHub
+ * `refs/pull/<iid>/head`; those commits are then looked up among the
+ * repository branches. Best effort: an unreachable remote yields '' and the
+ * request is shown without a branch.
  */
-async function resolveMergeRequestBranch(repoPath, remote, mrs) {
-  if (!remote || !mrs.length) return ''
-  const mr = mrs.find((item) => item && item.iid)
-  if (!mr) return ''
-  const headRef = remote.kind === 'github'
-    ? 'refs/pull/' + mr.iid + '/head'
-    : 'refs/merge-requests/' + mr.iid + '/head'
-  const commit = await mergeRequestHead(repoPath, headRef)
-  if (!commit) return ''
-  const local = await branchesAtCommit(repoPath, commit)
-  const candidates = local.length ? local : await remoteBranchesAtCommit(repoPath, commit)
-  return pickSourceBranch(candidates)
+async function attachMergeRequestBranches(repoPath, remote, mrs) {
+  if (!mrs.length) return mrs
+  const refs = mrs.map((mr) => (remote && mr.iid ? mergeRequestHeadRef(remote, mr.iid) : ''))
+  if (!refs.some(Boolean)) return mrs.map((mr) => ({ ...mr, branch: '' }))
+  const commits = await mergeRequestHeads(repoPath, refs)
+  const local = await localBranchesByCommit(repoPath)
+  // A checkout often only tracks its own branches, so anything the local refs
+  // cannot name is looked up on the remote — once, for all of them.
+  const unknown = commits.filter((commit) => commit && !(local.get(commit) ?? []).length)
+  const remoteBranches = unknown.length ? await remoteHeads(repoPath) : new Map()
+  return mrs.map((mr, index) => {
+    const commit = commits[index]
+    if (!commit) return { ...mr, branch: '' }
+    const known = local.get(commit) ?? []
+    const candidates = known.length ? known : remoteBranches.get(commit) ?? []
+    return { ...mr, branch: pickSourceBranch(candidates) }
+  })
+}
+
+function mergeRequestHeadRef(remote, iid) {
+  return remote.kind === 'github'
+    ? 'refs/pull/' + iid + '/head'
+    : 'refs/merge-requests/' + iid + '/head'
+}
+
+/** Branches of the repository, in the order the panel should prefer them. */
+function listBranches(checkoutBranch, mrs) {
+  const names = []
+  if (checkoutBranch) names.push(checkoutBranch)
+  for (const mr of mrs) {
+    if (mr.branch && !names.includes(mr.branch)) names.push(mr.branch)
+  }
+  return names
 }
 
 function pickSourceBranch(names) {
@@ -634,23 +670,20 @@ function pickSourceBranch(names) {
   return pick[0]
 }
 
-/** Branches of this repository (local and remote-tracking) pointing at `commit`. */
-async function branchesAtCommit(repoPath, commit) {
+/** Every branch this repository knows about, keyed by the commit it points at. */
+async function localBranchesByCommit(repoPath) {
+  const byCommit = new Map()
   const output = await git(['for-each-ref', '--format=%(objectname) %(refname)', 'refs/remotes', 'refs/heads'], repoPath)
-  if (!output) return []
-  const names = []
+  if (!output) return byCommit
   for (const line of output.split('\n')) {
     const [sha, ref] = line.trim().split(' ')
-    if (sha !== commit || !ref) continue
-    names.push(ref.replace(/^refs\/remotes\/[^/]+\//, '').replace(/^refs\/heads\//, ''))
+    if (!sha || !ref) continue
+    const name = ref.replace(/^refs\/remotes\/[^/]+\//, '').replace(/^refs\/heads\//, '')
+    const list = byCommit.get(sha)
+    if (list) list.push(name)
+    else byCommit.set(sha, [name])
   }
-  return names
-}
-
-/** Same answer, but read from the remote instead of the local ref cache. */
-async function remoteBranchesAtCommit(repoPath, commit) {
-  const heads = await remoteHeads(repoPath)
-  return heads.get(commit) ?? []
+  return byCommit
 }
 
 async function remoteHeads(repoPath) {
@@ -672,14 +705,40 @@ async function remoteHeads(repoPath) {
   return heads
 }
 
-async function mergeRequestHead(repoPath, headRef) {
-  const key = repoPath + ' ' + headRef
-  const cached = remoteCache.get(key)
-  if (cached && Date.now() - cached.at < MR_HEAD_TTL_MS) return cached.sha
-  const output = await gitNetwork(['ls-remote', 'origin', headRef], repoPath)
-  const sha = output ? (output.split('\t')[0] ?? '') : ''
-  if (sha) remember(remoteCache, key, { at: Date.now(), sha })
-  return sha
+/**
+ * The commit each request was opened from, one entry per ref in the order given.
+ * `ls-remote` accepts several refs at once, so a workspace with three requests
+ * still costs one round trip.
+ */
+async function mergeRequestHeads(repoPath, refs) {
+  const commits = new Map()
+  const wanted = []
+  for (const ref of refs) {
+    if (!ref || wanted.includes(ref)) continue
+    const cached = remoteCache.get(repoPath + ' ' + ref)
+    if (cached && Date.now() - cached.at < MR_HEAD_TTL_MS) {
+      commits.set(ref, cached.sha)
+      continue
+    }
+    wanted.push(ref)
+  }
+  if (wanted.length) {
+    const output = await gitNetwork(['ls-remote', 'origin', ...wanted], repoPath)
+    const found = new Map()
+    if (output) {
+      for (const line of output.split('\n')) {
+        const [sha, ref] = line.trim().split('\t')
+        if (sha && ref) found.set(ref, sha)
+      }
+    }
+    for (const ref of wanted) {
+      const sha = found.get(ref) ?? ''
+      if (!sha) continue
+      remember(remoteCache, repoPath + ' ' + ref, { at: Date.now(), sha })
+      commits.set(ref, sha)
+    }
+  }
+  return refs.map((ref) => (ref ? commits.get(ref) ?? '' : ''))
 }
 
 function remember(cache, key, value) {
@@ -730,7 +789,12 @@ function collectMergeRequests(text, hits, hitIndex) {
     const gitlab = GITLAB_MR_PATTERN.exec(url)
     const github = GITHUB_PR_PATTERN.exec(url)
     if (!gitlab && !github) continue
-    url = url.replace(/[#?].*$/, '').replace(/\/+$/, '')
+    // Chat text glues markdown and punctuation onto the number itself
+    // (`!8738**（Draft…`). Cut at the end of the match: a longer URL would both
+    // leak those characters into the link and defeat the de-duplication below,
+    // because every mention would produce a different string.
+    const matched = gitlab ?? github
+    url = url.slice(0, matched.index + matched[0].length)
     hits.push({
       url,
       kind: gitlab ? 'gitlab' : 'github',
@@ -807,12 +871,7 @@ function safeHost(url) {
   }
 }
 
-/** The branch a workspace is presented as: the merge request's source branch when it opened one. */
-function displayBranch(workspace) {
-  return String(workspace.mrBranch || workspace.branch || '').replace(/^origin\//, '')
-}
-
-/** The branch a checkout itself sits on, as opposed to the one the panel shows. */
+/** The branch a checkout itself sits on, as opposed to the branches its requests came from. */
 function checkoutBranch(workspace) {
   return String(workspace.branch || '').replace(/^origin\//, '')
 }
@@ -861,21 +920,22 @@ function dropSupersededCheckouts(workspaces) {
 }
 
 /**
- * The merge request's source branch is resolved per checkout, so several
- * checkouts of one repository can advertise the same one, and the panel would
- * show them all as workspaces working on that same request.
+ * The merge requests' source branches are resolved per checkout, so several
+ * checkouts of one repository can advertise the same ones, and the panel would
+ * show them all as workspaces working on the same branches.
  *
  * This is a plugin for DSH sessions, so the workspace DSH created for the
  * session wins: it is the one the session runs in, and the checkout the work
  * happens to be parked in elsewhere is context. Without one, the checkout
- * sitting on the request's own branch is kept; with neither, the branch is
+ * sitting on one of those branches is kept; with neither, the branches are
  * context here and they all stay.
  */
 function preferSessionWorkspace(workspaces) {
   const groups = new Map()
   for (const workspace of workspaces) {
-    if (!workspace.mrBranch) continue
-    const key = repositoryKey(workspace) + '|' + workspace.mrBranch
+    const branches = workspace.mrBranches || []
+    if (!branches.length) continue
+    const key = repositoryKey(workspace) + '|' + branches.join('|')
     const group = groups.get(key)
     if (group) group.push(workspace)
     else groups.set(key, [workspace])
@@ -887,7 +947,7 @@ function preferSessionWorkspace(workspaces) {
     const own = group.filter((workspace) => workspace.sessionWorkspace)
     const keep = own.length
       ? own
-      : group.filter((workspace) => checkoutBranch(workspace) === workspace.mrBranch)
+      : group.filter((workspace) => (workspace.mrBranches || []).includes(checkoutBranch(workspace)))
     if (!keep.length) continue
     for (const workspace of group) {
       if (!keep.includes(workspace)) dropped.add(workspace)

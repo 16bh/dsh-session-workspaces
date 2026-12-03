@@ -51,14 +51,33 @@ window.__ModuleLoader__.load({
       '.dsh-sw-branch{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 6px;border-radius:6px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font-family:' + MONO + ';font-size:11px}',
       '.dsh-sw-mono{font-family:' + MONO + ';font-size:11px}',
       '.dsh-sw-ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}',
-      '.dsh-sw-mrs{display:flex;flex-wrap:wrap;align-items:center;gap:4px;min-width:0}',
-      '.dsh-sw-mr-label{flex:0 0 auto;color:var(--dsw-alias-label-tertiary);font-size:10px;letter-spacing:.02em}',
-      // The merge request is the one thing a workspace card is opened for, so it
-      // is a filled button; everything else on the card stays flat text.
-      '.dsh-sw-mr{display:inline-flex;align-items:center;gap:4px;max-width:100%;height:24px;padding:0 10px;border:1px solid var(--dsw-alias-button-primary-fill);border-radius:6px;background:var(--dsw-alias-button-primary-fill);color:#fff;text-decoration:none;font-family:' + MONO + ';font-size:11px;font-weight:500;line-height:1}',
-      '.dsh-sw-mr:hover{color:#fff;background:var(--dsw-alias-button-primary-hover);border-color:var(--dsw-alias-button-primary-hover)}',
-      '.dsh-sw-mr[data-new=true]{background:transparent;border-style:dashed;border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);font-family:inherit;font-weight:400}',
-      '.dsh-sw-mr[data-new=true]:hover{background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l3);color:var(--dsw-alias-label-primary)}',
+      // Requests are a list, not a row of pills: one repository can be worked on
+      // through several branches at once, and pills of uneven width wrap into a
+      // ragged pile where the eye cannot compare them. One line per request
+      // lines the numbers up and leaves room for the branch and the state.
+      '.dsh-sw-mrs{display:flex;flex-direction:column;gap:1px;min-width:0;margin:1px -4px -2px}',
+      '.dsh-sw-mr{display:flex;align-items:center;gap:6px;min-width:0;height:22px;padding:0 6px;border-radius:6px;color:var(--dsw-alias-label-secondary);text-decoration:none;font-size:11px;line-height:1}',
+      '.dsh-sw-mr:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
+      '.dsh-sw-mr:focus-visible{outline:2px solid var(--dsw-alias-border-l3);outline-offset:-2px}',
+      '.dsh-sw-mr .dsh-sw-ico{color:inherit;opacity:.75}',
+      '.dsh-sw-mr-iid{flex:0 0 auto;font-family:' + MONO + ';font-size:11px;font-weight:500;color:var(--dsw-alias-label-primary)}',
+      // The branch takes what the number and the state leave, so the union of
+      // all lines stays aligned however long the names are.
+      '.dsh-sw-mr-branch{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:' + MONO + ';font-size:11px;color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-sw-mr-state{flex:0 0 auto;font-size:10px;color:var(--dsw-alias-label-tertiary)}',
+      // A merged request is history: the whole line steps back, so what still
+      // waits for review is what the eye lands on. Colour carries that state on
+      // the right-hand word, which is the same signal the 当前 tag uses.
+      '.dsh-sw-mr[data-state=merged]{color:var(--dsw-alias-label-tertiary)}',
+      '.dsh-sw-mr[data-state=merged] .dsh-sw-mr-iid{color:var(--dsw-alias-label-tertiary);font-weight:400}',
+      '.dsh-sw-mr[data-state=merged] .dsh-sw-mr-branch{opacity:.7}',
+      '.dsh-sw-mr[data-state=opened] .dsh-sw-mr-branch{color:var(--dsw-alias-label-secondary)}',
+      '.dsh-sw-mr[data-state=opened] .dsh-sw-mr-state{color:var(--dsw-alias-state-success-primary)}',
+      // The fallback is only there when the workspace has no request yet, so it
+      // keeps its own dashed outline instead of stretching across the list.
+      '.dsh-sw-mr[data-new=true]{align-self:flex-start;height:24px;padding:0 10px;border:1px dashed var(--dsw-alias-border-l2);font-family:inherit}',
+      '.dsh-sw-mr[data-new=true]:hover{border-color:var(--dsw-alias-border-l3)}',
+      '.dsh-sw-mr-empty{align-self:flex-start;font-family:' + MONO + ';color:var(--dsw-alias-label-tertiary)}',
       // The remote address is a link to the repository's own page.
       '.dsh-sw-remote{display:inline-flex;align-items:center;gap:4px;min-width:0;color:var(--dsw-alias-label-secondary);text-decoration:none;font-family:' + MONO + ';font-size:11px}',
       '.dsh-sw-remote:hover{color:var(--dsw-alias-label-primary);text-decoration:underline}',
@@ -98,20 +117,21 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * The branch worth showing: the merge request's source branch when the
-     * session opened one from this workspace, otherwise the checkout's own.
+     * The branch the checkout sits on. A session that ran two pieces of work
+     * has more branches than this — each merge request names its own — so those
+     * are listed on the request itself, never folded into this one label.
      */
     function branchLabel(workspace) {
       if (!workspace) return ''
-      if (workspace.mrBranch) return workspace.mrBranch
       if (workspace.branch) return workspace.branch
       if (workspace.detached && workspace.commit) return 'detached @' + String(workspace.commit).slice(0, 8)
       return '未知分支'
     }
 
-    /** True when the checkout itself sits on another branch than the one shown. */
-    function checkoutDiffers(workspace) {
-      return Boolean(workspace && workspace.mrBranch && workspace.branch && workspace.mrBranch !== workspace.branch)
+    /** The branches the merge requests came from, which this checkout is not on. */
+    function otherBranches(workspace) {
+      const all = (workspace && workspace.branches) || []
+      return all.filter(function (name) { return name && name !== workspace.branch })
     }
 
     function workspaceSummary(list) {
@@ -120,6 +140,43 @@ window.__ModuleLoader__.load({
 
     function mrLabel(mr) {
       return (mr.kind === 'github' ? '#' : '!') + mr.iid
+    }
+
+    /**
+     * The state as the row styles it. An unreadable state stays empty: guessing
+     * "open" would be a claim the plugin cannot back.
+     */
+    function mrState(mr) {
+      const state = mr && mr.state
+      return state === 'merged' || state === 'opened' ? state : ''
+    }
+
+    /** The word shown on the right of the row; '' when the state is unknown. */
+    function mrStateText(mr) {
+      const state = mrState(mr)
+      if (state === 'merged') return '已合并'
+      if (state === 'opened') return '待合并'
+      return ''
+    }
+
+    /**
+     * Pending requests first: a merged one is a record of what the session
+     * finished, so it belongs below the ones still worth opening.
+     */
+    function orderMergeRequests(mrs) {
+      const pending = mrs.filter(function (mr) { return mrState(mr) !== 'merged' })
+      const merged = mrs.filter(function (mr) { return mrState(mr) === 'merged' })
+      return pending.concat(merged)
+    }
+
+    /**
+     * Branches this workspace touched that no listed request accounts for — a
+     * closed request keeps its branch but loses its link, so its branch has no
+     * line of its own and is only counted here.
+     */
+    function strayBranches(workspace) {
+      const shown = ((workspace && workspace.mrs) || []).map(function (mr) { return mr.branch }).filter(Boolean)
+      return otherBranches(workspace).filter(function (name) { return shown.indexOf(name) < 0 })
     }
 
     /** The config entry the hide button writes: the remote project when known. */
@@ -364,43 +421,51 @@ window.__ModuleLoader__.load({
      * one. Both at once would ask the reader to choose between two links that
      * do the same thing, so the entry is the fallback, never an addition.
      */
-    function MrChips(props) {
+    function MergeRequestList(props) {
       const workspace = props.workspace
       const mrs = (workspace && workspace.mrs) || []
 
-      let items
-      if (mrs.length) {
-        items = mrs.map(function (mr) {
-          return h('a', {
-            key: mr.url,
+      if (!mrs.length) {
+        const fallback = workspace && workspace.mrCreateUrl
+          ? h('a', {
             className: 'dsh-sw-mr',
-            href: mr.url,
+            'data-new': true,
+            href: workspace.mrCreateUrl,
             target: '_blank',
             rel: 'noreferrer noopener',
-            title: mr.url,
-          }, h(IconMr, { size: 11 }), mrLabel(mr))
-        })
-      } else if (workspace && workspace.mrCreateUrl) {
-        items = h('a', {
-          className: 'dsh-sw-mr',
-          'data-new': true,
-          href: workspace.mrCreateUrl,
-          target: '_blank',
-          rel: 'noreferrer noopener',
-          title: workspace.mrCreateUrl,
-        }, '新建 MR')
-      } else {
-        items = h('span', { className: 'dsh-sw-mono', style: { color: 'var(--dsw-alias-label-tertiary)' } }, '暂无')
+            title: workspace.mrCreateUrl,
+          }, h(IconMr, { size: 12 }), '新建 MR')
+          : h('span', { className: 'dsh-sw-mr dsh-sw-mr-empty' }, h(IconMr, { size: 12 }), '暂无 MR')
+        return h('div', { className: 'dsh-sw-mrs' }, fallback)
       }
 
       return h('div', { className: 'dsh-sw-mrs' },
-        h('span', { className: 'dsh-sw-mr-label' }, 'MR'),
-        items)
+        orderMergeRequests(mrs).map(function (mr) {
+          const state = mrState(mr)
+          const label = mrStateText(mr)
+          const detail = label ? label + ' · ' + mr.url : mr.url
+          return h('a', {
+            key: mr.url,
+            className: 'dsh-sw-mr',
+            'data-state': state || undefined,
+            href: mr.url,
+            target: '_blank',
+            rel: 'noreferrer noopener',
+            title: detail,
+          },
+          h('span', { className: 'dsh-sw-ico' }, h(IconMr, { size: 12 })),
+          h('span', { key: 'iid', className: 'dsh-sw-mr-iid' }, mrLabel(mr)),
+          mr.branch
+            ? h('span', { key: 'branch', className: 'dsh-sw-mr-branch', title: mr.branch }, mr.branch)
+            : null,
+          label ? h('span', { key: 'state', className: 'dsh-sw-mr-state' }, label) : null)
+        }))
     }
 
     function WorkspaceCard(props) {
       const workspace = props.workspace
       const hasRemote = Boolean(workspace.remote)
+      const extraBranches = strayBranches(workspace)
 
       return h('div', { className: 'dsh-sw-card' },
         h('div', { className: 'dsh-sw-row' },
@@ -421,10 +486,13 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dsh-sw-row' },
           h('span', { className: 'dsh-sw-ico' }, h(IconBranch, { size: 12 })),
           h('span', { className: 'dsh-sw-branch', title: branchLabel(workspace) }, branchLabel(workspace)),
-          checkoutDiffers(workspace)
-            ? h('span', { className: 'dsh-sw-tag', title: '本地检出在此分支' }, '检出 ' + workspace.branch)
+          extraBranches.length
+            ? h('span', {
+              className: 'dsh-sw-tag',
+              title: '另有 ' + extraBranches.length + ' 个分支没有 MR：' + extraBranches.join(' · '),
+            }, '+' + extraBranches.length + ' 分支')
             : null,
-          workspace.detached && !workspace.mrBranch ? h('span', { className: 'dsh-sw-tag' }, 'detached') : null),
+          workspace.detached && !workspace.branch ? h('span', { className: 'dsh-sw-tag' }, 'detached') : null),
 
         h('div', { className: 'dsh-sw-row', 'data-dim': true, title: workspace.path },
           h('span', { className: 'dsh-sw-ellipsis dsh-sw-mono' }, workspace.path)),
@@ -441,7 +509,7 @@ window.__ModuleLoader__.load({
             h('span', { className: 'dsh-sw-ico' }, h(IconExternal, { size: 11 })),
             h('span', { className: 'dsh-sw-ellipsis' }, workspace.remote.host + '/' + workspace.remote.projectPath))) : null,
 
-        h(MrChips, { workspace: workspace }))
+        h(MergeRequestList, { workspace: workspace }))
     }
 
     /* ---------------------------------------------------------------- */

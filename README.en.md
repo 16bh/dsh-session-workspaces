@@ -21,10 +21,11 @@ dsh-session-workspaces keeps that information where you cannot miss it:
 ## What you get
 
 - **Header chip**: a single workspace reads `branch icon + repo name | branch`; several read `2 workspaces | 2 branches`, with a small dot when any of them has a merge request.
-- **Right-sidebar panel**, one card per workspace: current branch, checkout path (one-click copy), remote address (the whole line is a link), MR button.
+- **Right-sidebar panel**, one card per workspace: current branch, checkout path (one-click copy), remote address (the whole line is a link), MR list.
 - **Noise can be hidden**: an eye button on a card hides that workspace from the panel, and the collapsed `hidden` row at the bottom restores it (see below).
-- **The branch is the one the session works on**: when a merge request exists, its source branch is shown; if the local checkout still sits on master, a grey `checkout master` tag follows, so the mismatch is explicit instead of confusing.
-- **The MR is the only action on a card**: an existing MR is a filled button (`#128` / `!34`); only when there is none do you get the dashed `New MR` fallback. The two are mutually exclusive, and a closed MR no longer appears at all (see below).
+- **One workspace can hold several branches**: the branch on the card is the one the checkout sits on; when a session worked on a service and a job side by side, every merge request names its own source branch, and a `+N branches` tag says how many more branches have no merge request at all.
+- **The MR is the only action on a card**: one request per branch, one row each (`#128` / `!34` + its source branch + state), left-aligned into a list so the numbers and states can be scanned down one column; only when there is none do you get the dashed `New MR` fallback. The two are mutually exclusive, and a closed MR no longer appears at all (see below).
+- **The state sits on the row, so nothing has to be opened to see it**: the one still under review reads at full strength with a green `Open` on the right; a merged one is dimmed across the whole row, says `Merged`, and sorts to the bottom of the list — one glance tells you what is left to do. When the state cannot be read, neither end says anything rather than pretending it is open.
 - **One card per repository, not per checkout**: when the repository also has a working-branch checkout, only that one is shown (see below).
 - **Hands off your repositories**: it reads the session log and runs `git` queries; the only thing it writes is its own hide list.
 - Light and dark themes, Chinese and English UI.
@@ -63,11 +64,12 @@ The host half (`index.js`) collects every working directory mentioned in the ses
 | --- | --- |
 | `name` / `path` | Workspace name and absolute path (same-named workspaces get a disambiguating suffix) |
 | `branch` / `detached` / `commit` | Branch the checkout sits on, whether HEAD is detached, the commit |
-| `mrBranch` | Source branch of the merge request seen in the session, resolved through `refs/merge-requests/<iid>/head` on the remote (GitHub: `refs/pull/<iid>/head`) |
+| `branches` | Every branch this workspace touches: the checkout's own first, then each request's source branch, de-duplicated |
+| `mrBranches` | The set of source branches behind the requests (the checkout's own branch excluded); de-duplication uses it to decide whether two workspaces are watching the same requests |
 | `isWorktree` / `worktreeName` | Whether the checkout is a git worktree, and its name |
 | `remote` | Parsed hosting platform: `host`, `projectPath`, `webBase`, `kind` (gitlab / github / gitee / unknown) |
 | `mrCreateUrl` | Deep link that opens a new MR with `source_branch` prefilled |
-| `mrs` | MR links found in the session log, de-duplicated by `iid` |
+| `mrs` | MRs found in the session log, de-duplicated by `iid`, each with its `state` (`opened` / `merged` / empty when unreadable; closed ones are not returned) and its own source `branch` (resolved through `refs/merge-requests/<iid>/head`, GitHub: `refs/pull/<iid>/head`) |
 | `current` | Whether this is the session's current working directory |
 | `sessionWorkspace` | Whether DSH created this checkout for the session (from the worktree-created record in the log); kept in preference to others when de-duplicating |
 | `cwds` / `sources` | Matching working directories and where they were found |
@@ -90,9 +92,9 @@ A project often has two checkouts side by side: the dev one you actually work in
 
 - **Same repository** is decided by the parsed remote (`host/projectPath`, shared by both clones); without a remote it falls back to `repositoryPath` (a main checkout and its worktrees share the same git common directory).
 - **When any checkout in the group sits off master/main** (a dev branch, a feature branch, a `codex/*` branch, a detached worktree — the name does not matter), the other checkouts that sit on master/main are dropped: they were the starting point, not the workspace.
-- **Membership follows the branch the checkout sits on, not the branch the card displays**: a master checkout carrying a merge request displays that merge request's source branch, and judging it by the displayed branch would stop it from looking like master, leaving it beside the worktree of that same branch.
+- **Membership follows the branch the checkout sits on, not the branches its requests came from**: a master checkout carrying a merge request points at a dev branch elsewhere, and judging it by that would stop it from looking like master, leaving it beside the worktree of that same branch.
 - **The checkout the session is currently in is not dropped**, even when it sits on master; a group where every checkout sits on master/main is returned unchanged, so two same-named master clones still show both.
-- **Checkouts aimed at the same merge request collapse too**: the source branch is resolved per checkout, so a checkout that merely passed through the repository gets the same branch written on it and reads as a second workspace working on that same request. This is the DSH panel, so **the checkout DSH created for the session wins** — that is where the session runs, and work parked in another checkout is context. A session without a checkout of its own (older sessions, no worktree) falls back to the one sitting on that branch; with neither, the branch is only context and they all stay.
+- **Checkouts aimed at the same merge requests collapse too**: the source branches are resolved per checkout, so a checkout that merely passed through the repository gets the same branches written on it and reads as a second workspace working on the same requests. This is the DSH panel, so **the checkout DSH created for the session wins** — that is where the session runs, and work parked in another checkout is context. A session without a checkout of its own (older sessions, no worktree) falls back to the one sitting on that branch; with neither, the branch is only context and they all stay.
 
 De-duplication runs before name disambiguation — otherwise the two same-named checkouts would first be prefixed with their parent directories and no longer look like the same repository.
 
@@ -101,9 +103,9 @@ De-duplication runs before name disambiguation — otherwise the two same-named 
 The MR on a card is "the thing to do now". A closed one is history, so its link leaves the card.
 
 - **Where the state comes from**: one `glab api` (GitLab) / `gh api` (GitHub) call per `iid`, reusing the CLI credentials already on the machine — the plugin stores no token of its own. The answer is cached for 60 seconds.
-- **Only `closed` is dropped**: `merged` still shows, because a merged MR is the record of the work this session did. To drop it too, change one line in `dropClosedMergeRequests`.
+- **Only `closed` is dropped**: `merged` still shows, because a merged MR is the record of the work this session did — the row is simply dimmed, says `Merged`, and sorts to the bottom, so it reads apart from the ones still waiting. To drop it too, add one filter in `annotateMergeRequests`.
 - **Unknown state keeps the link**: no `glab` / `gh`, no login, or no answer from the platform means the state is unknown, and the link stays. One extra link beats hiding real work.
-- **The branch is unaffected**: the card still shows the MR's source branch — the closed one included — so closing an MR never falls back to master.
+- **The branches are unaffected**: a closed MR's source branch still counts in `branches` (shown by `+N branches`), so closing an MR never makes the workspace look like it never worked on that branch.
 
 ## Hiding a workspace
 
