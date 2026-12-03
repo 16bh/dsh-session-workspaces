@@ -401,11 +401,11 @@ async function inspectSession(session) {
   )
   // Both helpers return what they kept: dropping a checkout builds a new array,
   // so its result has to be the one returned, not the array passed in.
-  const kept = dropSupersededCheckouts(workspaces)
-  disambiguateNames(kept)
+  const matched = dropMismatchedMergeRequestCheckouts(dropSupersededCheckouts(workspaces))
+  disambiguateNames(matched)
 
   const hidden = readHidden()
-  const visible = hidden.length ? kept.filter((workspace) => !isHidden(workspace, hidden)) : kept
+  const visible = hidden.length ? matched.filter((workspace) => !isHidden(workspace, hidden)) : matched
 
   return {
     sessionId: session.id ?? '',
@@ -829,12 +829,7 @@ function checkoutBranch(workspace) {
 function dropSupersededCheckouts(workspaces) {
   const groups = new Map()
   for (const workspace of workspaces) {
-    // Two clones of one project share the remote; a main checkout and its
-    // worktrees share repositoryPath. Without either, the checkouts are only
-    // namesakes and must both survive.
-    const key = workspace.remote
-      ? 'remote:' + workspace.remote.host.toLowerCase() + '/' + workspace.remote.projectPath.toLowerCase()
-      : 'repo:' + (workspace.repositoryPath || workspace.path)
+    const key = repositoryKey(workspace)
     const group = groups.get(key)
     if (group) group.push(workspace)
     else groups.set(key, [workspace])
@@ -857,6 +852,48 @@ function dropSupersededCheckouts(workspaces) {
   }
   if (!dropped.size) return workspaces
   return workspaces.filter((workspace) => !dropped.has(workspace))
+}
+
+/**
+ * The merge request's source branch is resolved per checkout, so several
+ * checkouts of one repository can advertise the same one: the branch lives in
+ * whichever checkout sits on it, and the ones that only brushed past the
+ * repository would otherwise read as a second workspace working on that same
+ * request. Keep the checkout whose own branch is the one the request came from;
+ * if no checkout is on it, the branch is context here and both stay.
+ */
+function dropMismatchedMergeRequestCheckouts(workspaces) {
+  const groups = new Map()
+  for (const workspace of workspaces) {
+    if (!workspace.mrBranch) continue
+    const key = repositoryKey(workspace) + '|' + workspace.mrBranch
+    const group = groups.get(key)
+    if (group) group.push(workspace)
+    else groups.set(key, [workspace])
+  }
+
+  const dropped = new Set()
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    const onBranch = group.filter((workspace) => checkoutBranch(workspace) === workspace.mrBranch)
+    if (!onBranch.length) continue
+    for (const workspace of group) {
+      if (!onBranch.includes(workspace)) dropped.add(workspace)
+    }
+  }
+  if (!dropped.size) return workspaces
+  return workspaces.filter((workspace) => !dropped.has(workspace))
+}
+
+/**
+ * Two clones of one project share the remote; a main checkout and its worktrees
+ * share repositoryPath. Without either, the checkouts are only namesakes and
+ * must both survive.
+ */
+function repositoryKey(workspace) {
+  return workspace.remote
+    ? 'remote:' + workspace.remote.host.toLowerCase() + '/' + workspace.remote.projectPath.toLowerCase()
+    : 'repo:' + (workspace.repositoryPath || workspace.path)
 }
 
 function disambiguateNames(workspaces) {
