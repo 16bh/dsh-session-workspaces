@@ -104,7 +104,7 @@ The hide list is **global** and lives in `~/.dsh/session-workspaces/config.json`
 { "hidden": ["ott/ott-skills", "go-ott", "/Users/<user>/project/scratch"] }
 ```
 
-An entry may be a remote project path (`ott/ott-skills`), `<host>/<projectPath>`, an absolute path, or a repository directory name; a workspace is hidden when any entry matches, so hand-editing and the panel button write the same thing. A leading `~` is expanded, and a broken file is treated as "nothing hidden" instead of emptying the panel.
+An entry may be a remote project path (`ott/ott-skills`), `<host>/<projectPath>`, an absolute path, or a repository name — both the directory name (`skills`) and the remote project name (`ott-skills`) count; a workspace is hidden when any entry matches, so hand-editing and the panel button write the same thing. A leading `~` is expanded, and a broken file is treated as "nothing hidden" instead of emptying the panel.
 
 ## How workspaces are discovered
 

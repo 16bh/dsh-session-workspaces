@@ -298,7 +298,11 @@ function identityKeys(workspace) {
     workspace.repositoryPath ? basename(workspace.repositoryPath) : '',
   ]
   if (workspace.remote) {
-    keys.push(workspace.remote.projectPath, workspace.remote.host + '/' + workspace.remote.projectPath)
+    keys.push(
+      workspace.remote.projectPath,
+      basename(workspace.remote.projectPath),
+      workspace.remote.host + '/' + workspace.remote.projectPath,
+    )
   }
   return keys.filter(Boolean).map(normalizeKey)
 }

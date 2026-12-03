@@ -104,7 +104,7 @@ dsh plugin --profile desktop add link:/path/to/dsh-session-workspaces
 { "hidden": ["ott/ott-skills", "go-ott", "/Users/<user>/project/scratch"] }
 ```
 
-每一项可以是远端项目路径（`ott/ott-skills`）、`<host>/<projectPath>`、绝对路径，或者仓库目录名；工作区命中其中任意一项就被隐藏，所以手写和面板按钮写的是同一份东西。开头的 `~` 会展开，写坏文件时按「什么都没隐藏」处理，面板不会变空。
+每一项可以是远端项目路径（`ott/ott-skills`）、`<host>/<projectPath>`、绝对路径，或者仓库名——目录名（`skills`）和远端项目名（`ott-skills`）都算；工作区命中其中任意一项就被隐藏，所以手写和面板按钮写的是同一份东西。开头的 `~` 会展开，写坏文件时按「什么都没隐藏」处理，面板不会变空。
 
 ## 工作区是怎么找出来的
 
