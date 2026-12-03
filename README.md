@@ -101,10 +101,10 @@ dsh plugin --profile desktop add link:/path/to/dsh-session-workspaces
 隐藏记录是**全局的**，存在 `~/.dsh/session-workspaces/config.json`（目录可用环境变量 `DSH_SESSION_WORKSPACES_DIR` 覆盖）：
 
 ```json
-{ "hidden": ["ott/ott-skills", "go-ott", "/Users/<user>/project/scratch"] }
+{ "hidden": ["acme/design-system", "playground", "/Users/<user>/project/scratch"] }
 ```
 
-每一项可以是远端项目路径（`ott/ott-skills`）、`<host>/<projectPath>`、绝对路径，或者仓库名——目录名（`skills`）和远端项目名（`ott-skills`）都算；工作区命中其中任意一项就被隐藏，所以手写和面板按钮写的是同一份东西。开头的 `~` 会展开，写坏文件时按「什么都没隐藏」处理，面板不会变空。
+每一项可以是远端项目路径（`acme/design-system`）、`<host>/<projectPath>`、绝对路径，或者仓库名——目录名（`ds`）和远端项目名（`design-system`）都算；工作区命中其中任意一项就被隐藏，所以手写和面板按钮写的是同一份东西。开头的 `~` 会展开，写坏文件时按「什么都没隐藏」处理，面板不会变空。
 
 ## 工作区是怎么找出来的
 
@@ -123,7 +123,7 @@ dsh plugin --profile desktop add link:/path/to/dsh-session-workspaces
 
 ```
 GET  /session-workspaces/api/state?sessionId=<id>
-POST /session-workspaces/api/hidden      body: {"key": "ott/ott-skills", "hidden": true}
+POST /session-workspaces/api/hidden      body: {"key": "acme/design-system", "hidden": true}
 ```
 
 GET 成功返回 `{ ok: true, value: { ... } }`，失败返回 `{ ok: false, error: { code, message } }`（例如会话不存在返回 404 `not_found`）。响应按 `sessionId + session.seq` 缓存。

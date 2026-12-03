@@ -101,10 +101,10 @@ A session often mixes the repository you are actually changing with ones you mer
 The hide list is **global** and lives in `~/.dsh/session-workspaces/config.json` (override the directory with `DSH_SESSION_WORKSPACES_DIR`):
 
 ```json
-{ "hidden": ["ott/ott-skills", "go-ott", "/Users/<user>/project/scratch"] }
+{ "hidden": ["acme/design-system", "playground", "/Users/<user>/project/scratch"] }
 ```
 
-An entry may be a remote project path (`ott/ott-skills`), `<host>/<projectPath>`, an absolute path, or a repository name — both the directory name (`skills`) and the remote project name (`ott-skills`) count; a workspace is hidden when any entry matches, so hand-editing and the panel button write the same thing. A leading `~` is expanded, and a broken file is treated as "nothing hidden" instead of emptying the panel.
+An entry may be a remote project path (`acme/design-system`), `<host>/<projectPath>`, an absolute path, or a repository name — both the directory name (`ds`) and the remote project name (`design-system`) count; a workspace is hidden when any entry matches, so hand-editing and the panel button write the same thing. A leading `~` is expanded, and a broken file is treated as "nothing hidden" instead of emptying the panel.
 
 ## How workspaces are discovered
 
@@ -123,7 +123,7 @@ The host registers two routes:
 
 ```
 GET  /session-workspaces/api/state?sessionId=<id>
-POST /session-workspaces/api/hidden      body: {"key": "ott/ott-skills", "hidden": true}
+POST /session-workspaces/api/hidden      body: {"key": "acme/design-system", "hidden": true}
 ```
 
 GET returns `{ ok: true, value: { ... } }` on success and `{ ok: false, error: { code, message } }` on failure (an unknown session is a 404 `not_found`). Responses are cached per `sessionId + session.seq`.
