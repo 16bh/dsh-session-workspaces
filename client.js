@@ -15,6 +15,11 @@ window.__ModuleLoader__.load({
     const ENDPOINT = 'session-workspaces/api/state'
     const HIDDEN_ENDPOINT = 'session-workspaces/api/hidden'
     const REFRESH_MS = 15000
+    // The host answers before the merge-request lookups finish and marks that
+    // answer pending; a short retry turns the badge on a moment later instead of
+    // showing the panel without it until the next poll.
+    const PENDING_RETRY_MS = 1200
+    const MAX_PENDING_RETRIES = 3
     const STYLE_ID = 'dsh-session-workspaces-style'
     const MONO = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
     /** The right Sidebar tab type this plugin owns; the chip opens it by kind. */
@@ -332,6 +337,7 @@ window.__ModuleLoader__.load({
     function useWorkspaceState(sessionId) {
       const [state, setState] = React.useState({ phase: 'idle', value: null, error: '' })
       const abortRef = React.useRef(null)
+      const retryRef = React.useRef({ tries: 0, timer: 0 })
 
       const load = React.useCallback(async function () {
         if (!sessionId) return
@@ -356,6 +362,15 @@ window.__ModuleLoader__.load({
             throw new Error(String(message))
           }
           setState({ phase: 'ready', value: payload.value, error: '' })
+          if (payload.value && payload.value.pending) {
+            if (retryRef.current.tries < MAX_PENDING_RETRIES) {
+              retryRef.current.tries += 1
+              window.clearTimeout(retryRef.current.timer)
+              retryRef.current.timer = window.setTimeout(function () { load() }, PENDING_RETRY_MS)
+            }
+          } else {
+            retryRef.current.tries = 0
+          }
         } catch (error) {
           if (error && error.name === 'AbortError') return
           setState(function (previous) {
@@ -366,6 +381,8 @@ window.__ModuleLoader__.load({
 
       React.useEffect(function () {
         setState({ phase: 'loading', value: null, error: '' })
+        retryRef.current.tries = 0
+        window.clearTimeout(retryRef.current.timer)
         load()
       }, [load])
 
@@ -376,6 +393,7 @@ window.__ModuleLoader__.load({
         window.addEventListener('focus', tick)
         return function () {
           window.clearInterval(timer)
+          window.clearTimeout(retryRef.current.timer)
           document.removeEventListener('visibilitychange', tick)
           window.removeEventListener('focus', tick)
           if (abortRef.current) abortRef.current.abort()
@@ -622,7 +640,13 @@ window.__ModuleLoader__.load({
         hiddenBlock,
         h('div', { className: 'dsh-sw-foot' },
           h('span', { className: 'dsh-sw-ellipsis' },
-            actionError ? '操作失败：' + actionError : error ? '刷新失败：' + error : '来自会话日志、本地 git 与 glab/gh')))
+            actionError
+              ? '操作失败：' + actionError
+              : error
+                ? '刷新失败：' + error
+                : value && value.pending
+                  ? '正在获取 MR 状态…'
+                  : '来自会话日志、本地 git 与 glab/gh')))
     }
 
     /* ---------------------------------------------------------------- */

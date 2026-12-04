@@ -31,7 +31,9 @@ const MAX_MRS_PER_WORKSPACE = 6
 const REMOTE_TTL_MS = 5 * 60_000
 const MR_HEAD_TTL_MS = 2 * 60_000
 const MR_STATE_TTL_MS = 60_000
-const MAX_REMOTE_CACHE = 16
+const MAX_REMOTE_CACHE = 128
+const MAX_SCAN_ENTRIES = 24
+const MAX_BACKGROUND_REFRESH = 2
 
 /** Event types whose payload may carry a merge-request link. */
 const SCANNED_EVENT_TYPES = new Set([
@@ -76,22 +78,48 @@ const GITLAB_MR_PATTERN = /\/-\/merge_requests\/(\d+)(?!\d)/
 const GITHUB_PR_PATTERN = /\/pull\/(\d+)(?!\d)/
 
 export function apply(ctx) {
-  const cache = new Map()
+  const state = createState()
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PATH,
-    handler: (req, res) => handleRequest(ctx, cache, req, res),
+    handler: (req, res) => handleRequest(ctx, state, req, res),
   }))
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: HIDDEN_ROUTE_PATH,
-    handler: (req, res) => handleHiddenRequest(ctx, cache, req, res),
+    handler: (req, res) => handleHiddenRequest(ctx, state, req, res),
   }))
 }
 
-async function handleRequest(ctx, cache, req, res) {
+/**
+ * The panel asks for one session twice at a time — the header chip and the
+ * Sidebar body each keep their own copy of the answer — and a burst of
+ * background work is worse than one shared answer, so the whole state of the
+ * plugin lives here: settled answers, the answer still being computed, and the
+ * merge-request details still being fetched for an answer already sent.
+ */
+function createState() {
+  return {
+    answers: new Map(),
+    pending: new Map(),
+    refreshing: new Set(),
+    queue: new Map(),
+    running: 0,
+    generation: 0,
+  }
+}
+
+function resetState(state) {
+  state.answers.clear()
+  state.pending.clear()
+  state.refreshing.clear()
+  state.queue.clear()
+  state.generation += 1
+}
+
+async function handleRequest(ctx, state, req, res) {
   let admitted = false
   try {
     admitted = isAdmitted(ctx, req)
@@ -115,27 +143,98 @@ async function handleRequest(ctx, cache, req, res) {
   const session = ctx.sessions.get(sessionId)
   if (!session) return sendJson(res, 404, failure('not_found', '找不到这个会话'))
 
-  const cacheKey = sessionId + ':' + String(session.seq ?? 0)
-  const cached = cache.get(cacheKey)
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
-    return sendJson(res, 200, { ok: true, value: cached.value })
-  }
+  const key = sessionId + ':' + String(session.seq ?? 0)
 
   let value
   try {
-    value = await inspectSession(session)
+    value = await answerFor(state, key, session)
   } catch (error) {
     return sendJson(res, 500, failure('internal_error', String(error?.message ?? error)))
   }
 
-  cache.set(cacheKey, { at: Date.now(), value })
-  while (cache.size > MAX_CACHE_ENTRIES) {
-    const oldest = cache.keys().next()
-    if (oldest.done) break
-    cache.delete(oldest.value)
+  sendJson(res, 200, { ok: true, value })
+}
+
+/**
+ * One answer per session revision, however many requests ask for it at once:
+ * the chip and the Sidebar body ask for the same session in the same tick, and
+ * the second caller must join the computation already running rather than start
+ * a scan and a set of git calls of its own.
+ */
+function answerFor(state, key, session) {
+  const cached = state.answers.get(key)
+  if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+    // Asked again while the merge-request details were still on their way:
+    // keep that work scheduled instead of only remembering it was needed.
+    if (cached.value?.pending) refreshInBackground(state, key, session)
+    return Promise.resolve(cached.value)
   }
 
-  sendJson(res, 200, { ok: true, value })
+  const running = state.pending.get(key)
+  if (running) return running
+
+  const promise = inspectSession(session, 'fast')
+    .then((value) => {
+      rememberAnswer(state, key, value)
+      if (value.pending) refreshInBackground(state, key, session)
+      return value
+    })
+    .finally(() => {
+      state.pending.delete(key)
+    })
+  state.pending.set(key, promise)
+  return promise
+}
+
+function rememberAnswer(state, key, value) {
+  state.answers.delete(key)
+  state.answers.set(key, { at: Date.now(), value })
+  while (state.answers.size > MAX_CACHE_ENTRIES) {
+    const oldest = state.answers.keys().next()
+    if (oldest.done) break
+    state.answers.delete(oldest.value)
+  }
+}
+
+/**
+ * Merge-request state and source branches live on the platform, so reading them
+ * costs seconds. The first answer is sent without them and this fills them in:
+ * the client asks again as soon as it sees `pending`, so the badge appears a
+ * moment later instead of holding the whole panel behind the network.
+ *
+ * Two at a time — the session list is easier to click through than the platform
+ * is to answer — and one job per session revision, so a burst of requests joins
+ * the work instead of multiplying it.
+ */
+function refreshInBackground(state, key, session) {
+  if (state.refreshing.has(key) || state.queue.has(key)) return
+  const generation = state.generation
+  state.queue.set(key, () => {
+    inspectSession(session, 'full')
+      .then((value) => {
+        // A hidden-workspace change rebuilt the answers this was computed from.
+        if (state.generation !== generation) return
+        rememberAnswer(state, key, value)
+      })
+      .catch(() => {})
+      .finally(() => {
+        state.refreshing.delete(key)
+        state.running -= 1
+        pumpRefresh(state)
+      })
+  })
+  pumpRefresh(state)
+}
+
+function pumpRefresh(state) {
+  while (state.running < MAX_BACKGROUND_REFRESH && state.queue.size) {
+    const next = state.queue.entries().next()
+    if (next.done) return
+    state.queue.delete(next.value[0])
+    state.refreshing.add(next.value[0])
+    state.running += 1
+    next.value[1]()
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -189,7 +288,7 @@ function failure(code, message) {
  * working in. The list lives in the plugin's own config file, so the panel's
  * hide button and a hand-edited JSON share one source of truth.
  */
-async function handleHiddenRequest(ctx, cache, req, res) {
+async function handleHiddenRequest(ctx, state, req, res) {
   let admitted = false
   try {
     admitted = isAdmitted(ctx, req)
@@ -225,7 +324,7 @@ async function handleHiddenRequest(ctx, cache, req, res) {
   }
 
   // Every cached answer was filtered with the previous list.
-  cache.clear()
+  resetState(state)
   sendJson(res, 200, { ok: true, value: { hidden: next } })
 }
 
@@ -323,47 +422,59 @@ function describeHiddenEntry(key) {
 /* session inspection                                                  */
 /* ------------------------------------------------------------------ */
 
-async function inspectSession(session) {
+/**
+ * The working directories and merge-request links a session mentions, read off
+ * its log. The log is append-only, so this answer only ever grows: what was
+ * scanned last time is kept per session and only the events appended since then
+ * are read, which is what makes coming back to a long conversation cheap.
+ */
+const scanCache = new Map()
+
+function scanSession(session) {
   const header = session.header ?? {}
   const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+  const sessionId = session.id ?? ''
 
-  const candidates = []
-  const seenCwds = new Set()
-  const addCandidate = (cwd, source) => {
-    if (typeof cwd !== 'string') return
-    const trimmed = cwd.trim()
-    if (!trimmed || !isAbsolute(trimmed)) return
-    const resolved = resolve(trimmed)
-    if (seenCwds.has(resolved)) return
-    seenCwds.add(resolved)
-    if (candidates.length >= MAX_CANDIDATES) return
-    candidates.push({ cwd: resolved, source })
+  const previous = scanCache.get(sessionId)
+  const reusable = Boolean(previous)
+    && previous.length <= events.length
+    && (previous.length === 0 || events[previous.length - 1] === previous.tail)
+
+  const scan = reusable ? previous : {
+    length: 0,
+    tail: null,
+    candidates: [],
+    seen: new Set(),
+    activeCwd: '',
+    // The checkouts DSH itself created for this session: everything else the
+    // session touched is context, these are the workspace the session runs in.
+    sessionWorkspaces: new Set(),
+    mrHits: [],
+    hitIndex: 0,
+    scanBudget: MAX_SCAN_CHARS,
   }
 
-  const headerCwd = typeof header.cwd === 'string' ? header.cwd : ''
-  addCandidate(headerCwd, 'session')
+  if (!reusable) {
+    scan.activeCwd = typeof header.cwd === 'string' ? header.cwd : ''
+    addScanCandidate(scan, scan.activeCwd, 'session')
+  }
 
-  let activeCwd = headerCwd
-  let scanBudget = MAX_SCAN_CHARS
-  let hitIndex = 0
-  const mrHits = []
-  // The checkouts DSH itself created for this session: everything else the
-  // session touched is context, these are the workspace the session runs in.
-  const sessionWorkspaces = new Set()
+  const addCandidate = (cwd, source) => addScanCandidate(scan, cwd, source)
 
-  for (const event of events) {
+  for (let index = scan.length; index < events.length; index += 1) {
+    const event = events[index]
     const type = event?.type
     const data = event?.data
     if (type === 'working-directory/change') {
       const cwd = data?.cwd
       if (typeof cwd === 'string' && cwd) {
-        activeCwd = cwd
+        scan.activeCwd = cwd
         addCandidate(cwd, 'directory')
       }
       continue
     }
     if (type === 'plugin:worktree/created') {
-      if (typeof data?.path === 'string' && data.path) sessionWorkspaces.add(safeRealpath(data.path))
+      if (typeof data?.path === 'string' && data.path) scan.sessionWorkspaces.add(safeRealpath(data.path))
       addCandidate(data?.path, 'worktree')
       addCandidate(data?.repositoryRoot, 'worktree')
       continue
@@ -373,35 +484,83 @@ async function inspectSession(session) {
     if (typeof data?.name === 'string' && data?.arguments !== undefined) {
       collectToolDirectories(data.name, data.arguments, addCandidate)
     }
-    if (scanBudget <= 0 || !SCANNED_EVENT_TYPES.has(type)) continue
+    if (scan.scanBudget <= 0 || !SCANNED_EVENT_TYPES.has(type)) continue
     const text = safeJson(data)
     if (!text) continue
-    scanBudget -= text.length
-    hitIndex = collectMergeRequests(text, mrHits, hitIndex)
+    scan.scanBudget -= text.length
+    scan.hitIndex = collectMergeRequests(text, scan.mrHits, scan.hitIndex)
   }
+
+  scan.length = events.length
+  scan.tail = events.length ? events[events.length - 1] : null
+
+  scanCache.delete(sessionId)
+  scanCache.set(sessionId, scan)
+  while (scanCache.size > MAX_SCAN_ENTRIES) {
+    const oldest = scanCache.keys().next()
+    if (oldest.done) break
+    scanCache.delete(oldest.value)
+  }
+
+  // A copy: a later append extends the kept entry, and a caller still waiting on
+  // git must not see its candidate list grow underneath it.
+  return {
+    candidates: scan.candidates.slice(),
+    mrHits: scan.mrHits.slice(),
+    activeCwd: scan.activeCwd,
+    headerCwd: typeof header.cwd === 'string' ? header.cwd : '',
+    sessionWorkspaces: new Set(scan.sessionWorkspaces),
+  }
+}
+
+function addScanCandidate(scan, cwd, source) {
+  if (typeof cwd !== 'string') return
+  const trimmed = cwd.trim()
+  if (!trimmed || !isAbsolute(trimmed)) return
+  const resolved = resolve(trimmed)
+  if (scan.seen.has(resolved)) return
+  scan.seen.add(resolved)
+  if (scan.candidates.length >= MAX_CANDIDATES) return
+  scan.candidates.push({ cwd: resolved, source })
+}
+
+/**
+ * `mode` decides how far the answer goes: 'fast' answers from the caches only
+ * and reports itself `pending` when a merge request is not in them yet, 'full'
+ * goes to the platform. The panel renders the fast answer first and the full one
+ * a moment later, so the conversation list never waits on `git ls-remote` or on
+ * `glab`.
+ */
+async function inspectSession(session, mode) {
+  const scan = scanSession(session)
+  const meta = { online: mode === 'full', pending: false }
 
   const gitAvailable = await detectGit()
   const groups = new Map()
 
   if (gitAvailable) {
-    for (const candidate of candidates) {
-      if (!isDirectory(candidate.cwd)) continue
+    // One call per candidate, all at once: each is a process, and 24 of them in
+    // a row cost more than their answers are worth.
+    const resolved = await Promise.all(scan.candidates.map(async (candidate) => {
+      if (!isDirectory(candidate.cwd)) return null
       const toplevel = await git(['rev-parse', '--show-toplevel'], candidate.cwd)
-      if (!toplevel) continue
-      const root = safeRealpath(toplevel)
-      let group = groups.get(root)
+      return toplevel ? { candidate, root: safeRealpath(toplevel) } : null
+    }))
+    for (const entry of resolved) {
+      if (!entry) continue
+      let group = groups.get(entry.root)
       if (!group) {
-        group = { path: root, cwds: [], sources: new Set() }
-        groups.set(root, group)
+        group = { path: entry.root, cwds: [], sources: new Set() }
+        groups.set(entry.root, group)
       }
-      if (!group.cwds.includes(candidate.cwd)) group.cwds.push(candidate.cwd)
-      group.sources.add(candidate.source)
+      if (!group.cwds.includes(entry.candidate.cwd)) group.cwds.push(entry.candidate.cwd)
+      group.sources.add(entry.candidate.source)
     }
   }
 
-  const activeRoot = activeCwd ? safeRealpath(activeCwd) : ''
+  const activeRoot = scan.activeCwd ? safeRealpath(scan.activeCwd) : ''
   const workspaces = await Promise.all(
-    [...groups.values()].map((group) => describeWorkspace(group, mrHits, activeRoot, sessionWorkspaces)),
+    [...groups.values()].map((group) => describeWorkspace(group, scan.mrHits, activeRoot, scan.sessionWorkspaces, meta)),
   )
   // Both helpers return what they kept: dropping a checkout builds a new array,
   // so its result has to be the one returned, not the array passed in.
@@ -413,15 +572,16 @@ async function inspectSession(session) {
 
   return {
     sessionId: session.id ?? '',
-    cwd: activeCwd || headerCwd || '',
+    cwd: scan.activeCwd || scan.headerCwd || '',
     gitAvailable,
     generatedAt: Date.now(),
+    pending: meta.pending,
     workspaces: visible,
     hidden: hidden.map((key) => describeHiddenEntry(key)),
   }
 }
 
-async function describeWorkspace(group, mrHits, activeRoot, sessionWorkspaces) {
+async function describeWorkspace(group, mrHits, activeRoot, sessionWorkspaces, meta) {
   const [branchName, headCommit, originUrl, remotes, gitDir, commonDir] = await Promise.all([
     git(['rev-parse', '--abbrev-ref', 'HEAD'], group.path),
     git(['rev-parse', '--short', 'HEAD'], group.path),
@@ -452,8 +612,8 @@ async function describeWorkspace(group, mrHits, activeRoot, sessionWorkspaces) {
   // job opens a merge request per branch. Each request therefore carries the
   // branch it was opened from instead of standing in for the whole workspace,
   // and a closed request still names its branch even though its link is gone.
-  const mrsWithBranch = await attachMergeRequestBranches(group.path, remote, allMrs)
-  const mrs = await annotateMergeRequests(mrsWithBranch, remote)
+  const mrsWithBranch = await attachMergeRequestBranches(group.path, remote, allMrs, meta)
+  const mrs = await annotateMergeRequests(mrsWithBranch, remote, meta)
   const branches = listBranches(branch, mrsWithBranch)
   // Answered separately from `branches`: the checkout sits on one of these on
   // someone's machine and on another of them elsewhere, so de-duplication has
@@ -512,6 +672,8 @@ function matchesRemote(url, remote) {
 /* ------------------------------------------------------------------ */
 
 const mrStateCache = new Map()
+/** One read per request, however many workspaces mention the same one. */
+const mrStateInflight = new Map()
 
 /**
  * Attach each merge request's state and drop the closed ones: the link is dead,
@@ -522,23 +684,44 @@ const mrStateCache = new Map()
  * is kept — an unreachable API must not hide real work, and the panel must not
  * claim a merge request is open when it merely cannot tell.
  */
-async function annotateMergeRequests(mrs, remote) {
+async function annotateMergeRequests(mrs, remote, meta) {
   if (!mrs.length) return mrs
   if (!remote) return mrs.map((mr) => ({ ...mr, state: '' }))
-  const states = await Promise.all(mrs.map((mr) => mergeRequestState(remote, mr.iid)))
+  const states = await Promise.all(mrs.map((mr) => mergeRequestState(remote, mr.iid, meta)))
   return mrs
     .map((mr, index) => ({ ...mr, state: states[index] || '' }))
     .filter((mr) => mr.state !== 'closed')
 }
 
-async function mergeRequestState(remote, iid) {
+async function mergeRequestState(remote, iid, meta) {
   if (!iid) return ''
   const key = remote.host + '/' + remote.projectPath + '!' + iid
   const cached = mrStateCache.get(key)
-  if (cached && Date.now() - cached.at < MR_STATE_TTL_MS) return cached.state
-  const state = await readMergeRequestState(remote, iid)
-  remember(mrStateCache, key, { at: Date.now(), state })
-  return state
+  if (cached) {
+    if (Date.now() - cached.at < MR_STATE_TTL_MS) return cached.state
+    // A known-but-old state beats no state at all: the answer is marked pending
+    // and refreshed, and the panel does not blink from "opened" to "unknown".
+    if (meta && !meta.online) {
+      meta.pending = true
+      return cached.state
+    }
+  }
+  if (meta && !meta.online) {
+    meta.pending = true
+    return ''
+  }
+  const running = mrStateInflight.get(key)
+  if (running) return running
+  const promise = readMergeRequestState(remote, iid)
+    .then((state) => {
+      remember(mrStateCache, key, { at: Date.now(), state })
+      return state
+    })
+    .finally(() => {
+      mrStateInflight.delete(key)
+    })
+  mrStateInflight.set(key, promise)
+  return promise
 }
 
 async function readMergeRequestState(remote, iid) {
@@ -616,6 +799,8 @@ function parseJson(text) {
 /* ------------------------------------------------------------------ */
 
 const remoteCache = new Map()
+/** One `ls-remote` per repository, however many workspaces ask for it. */
+const remoteHeadsInflight = new Map()
 
 /**
  * The branch each merge request was opened from. A session can run a service
@@ -626,16 +811,25 @@ const remoteCache = new Map()
  * repository branches. Best effort: an unreachable remote yields '' and the
  * request is shown without a branch.
  */
-async function attachMergeRequestBranches(repoPath, remote, mrs) {
+async function attachMergeRequestBranches(repoPath, remote, mrs, meta) {
   if (!mrs.length) return mrs
   const refs = mrs.map((mr) => (remote && mr.iid ? mergeRequestHeadRef(remote, mr.iid) : ''))
   if (!refs.some(Boolean)) return mrs.map((mr) => ({ ...mr, branch: '' }))
-  const commits = await mergeRequestHeads(repoPath, refs)
+  const heads = await mergeRequestHeads(repoPath, refs, meta.online)
+  if (heads.deferred) meta.pending = true
+  const commits = refs.map((ref) => (ref ? heads.commits.get(ref) ?? '' : ''))
   const local = await localBranchesByCommit(repoPath)
   // A checkout often only tracks its own branches, so anything the local refs
   // cannot name is looked up on the remote — once, for all of them.
   const unknown = commits.filter((commit) => commit && !(local.get(commit) ?? []).length)
-  const remoteBranches = unknown.length ? await remoteHeads(repoPath) : new Map()
+  let remoteBranches = new Map()
+  if (unknown.length) {
+    // An answer from before the commit was pushed still names a branch; only a
+    // cache that cannot answer at all leaves the request pending.
+    const looked = await remoteHeads(repoPath, meta.online)
+    if (looked) remoteBranches = looked
+    else meta.pending = true
+  }
   return mrs.map((mr, index) => {
     const commit = commits[index]
     if (!commit) return { ...mr, branch: '' }
@@ -686,23 +880,35 @@ async function localBranchesByCommit(repoPath) {
   return byCommit
 }
 
-async function remoteHeads(repoPath) {
+async function remoteHeads(repoPath, online = true) {
   const cached = remoteCache.get(repoPath)
   if (cached && Date.now() - cached.at < REMOTE_TTL_MS) return cached.heads
-  const output = await gitNetwork(['ls-remote', '--heads', 'origin'], repoPath)
-  const heads = new Map()
-  if (output) {
-    for (const line of output.split('\n')) {
-      const [sha, ref] = line.trim().split('\t')
-      if (!sha || !ref) continue
-      const name = ref.replace(/^refs\/heads\//, '')
-      const list = heads.get(sha)
-      if (list) list.push(name)
-      else heads.set(sha, [name])
+  // Offline asks for what is already known: an old list still names branches,
+  // and the answer is marked pending so the fresh one replaces it shortly.
+  if (!online) return cached ? cached.heads : null
+  const running = remoteHeadsInflight.get(repoPath)
+  if (running) return running
+  const promise = gitNetwork(['ls-remote', '--heads', 'origin'], repoPath).then((output) => {
+    const heads = new Map()
+    if (output) {
+      for (const line of output.split('\n')) {
+        const [sha, ref] = line.trim().split('\t')
+        if (!sha || !ref) continue
+        const name = ref.replace(/^refs\/heads\//, '')
+        const list = heads.get(sha)
+        if (list) list.push(name)
+        else heads.set(sha, [name])
+      }
+      remember(remoteCache, repoPath, { at: Date.now(), heads })
     }
-    remember(remoteCache, repoPath, { at: Date.now(), heads })
+    return heads
+  })
+  remoteHeadsInflight.set(repoPath, promise)
+  try {
+    return await promise
+  } finally {
+    remoteHeadsInflight.delete(repoPath)
   }
-  return heads
 }
 
 /**
@@ -710,7 +916,7 @@ async function remoteHeads(repoPath) {
  * `ls-remote` accepts several refs at once, so a workspace with three requests
  * still costs one round trip.
  */
-async function mergeRequestHeads(repoPath, refs) {
+async function mergeRequestHeads(repoPath, refs, online) {
   const commits = new Map()
   const wanted = []
   for (const ref of refs) {
@@ -722,28 +928,38 @@ async function mergeRequestHeads(repoPath, refs) {
     }
     wanted.push(ref)
   }
-  if (wanted.length) {
-    const output = await gitNetwork(['ls-remote', 'origin', ...wanted], repoPath)
-    const found = new Map()
-    if (output) {
-      for (const line of output.split('\n')) {
-        const [sha, ref] = line.trim().split('\t')
-        if (sha && ref) found.set(ref, sha)
-      }
-    }
-    for (const ref of wanted) {
-      const sha = found.get(ref) ?? ''
-      if (!sha) continue
-      remember(remoteCache, repoPath + ' ' + ref, { at: Date.now(), sha })
-      commits.set(ref, sha)
+  if (!wanted.length) return { commits, deferred: false }
+  if (!online) return { commits, deferred: true }
+  const output = await gitNetwork(['ls-remote', 'origin', ...wanted], repoPath)
+  const found = new Map()
+  if (output) {
+    for (const line of output.split('\n')) {
+      const [sha, ref] = line.trim().split('\t')
+      if (sha && ref) found.set(ref, sha)
     }
   }
-  return refs.map((ref) => (ref ? commits.get(ref) ?? '' : ''))
+  for (const ref of wanted) {
+    const sha = found.get(ref) ?? ''
+    if (!sha) continue
+    remember(remoteCache, repoPath + ' ' + ref, { at: Date.now(), sha })
+    commits.set(ref, sha)
+  }
+  return { commits, deferred: false }
 }
 
+/**
+ * Last write moves to the end and the oldest entry goes, so a burst of
+ * workspaces never throws away the whole table: a session list is worth more
+ * than the few entries that fall off the front.
+ */
 function remember(cache, key, value) {
-  if (cache.size >= MAX_REMOTE_CACHE) cache.clear()
+  cache.delete(key)
   cache.set(key, value)
+  while (cache.size > MAX_REMOTE_CACHE) {
+    const oldest = cache.keys().next()
+    if (oldest.done) break
+    cache.delete(oldest.value)
+  }
 }
 
 function collectToolDirectories(toolName, rawArguments, addCandidate) {
