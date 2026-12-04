@@ -77,6 +77,24 @@ const URL_PATTERN = /https?:\/\/[^\s"'<>()\[\]{}|]+/g
 const GITLAB_MR_PATTERN = /\/-\/merge_requests\/(\d+)(?!\d)/
 const GITHUB_PR_PATTERN = /\/pull\/(\d+)(?!\d)/
 
+/**
+ * TAPD work-item links. Two generations of TAPD's web UI serve the same item —
+ * `tapd_fe/<workspace>/story/detail/<id>` and `<workspace>/prong/stories/view/<id>` —
+ * so the type is read off a path segment, never off the shape of the whole URL.
+ * Only a full link on tapd.cn counts: a bare identifier is not a link, and an
+ * unrecognised path (an iteration card, a saved view) is dropped rather than
+ * guessed at.
+ */
+const TAPD_HOST = /(?:^|\.)tapd\.cn$/i
+const TAPD_KINDS = [
+  { kind: 'story', pattern: /(?:^|\/)(?:story|stories)\//i },
+  { kind: 'bug', pattern: /(?:^|\/)(?:bug|bugtrace)\//i },
+  { kind: 'task', pattern: /(?:^|\/)(?:task|tasks)\//i },
+]
+/** Chat text glues punctuation onto a URL; none of it belongs to the link. */
+const URL_TAIL = /[.,;:!?*'"。，、；：！？）】》」』]+$/
+const MAX_TAPD_LINKS = 20
+
 export function apply(ctx) {
   const state = createState()
 
@@ -451,6 +469,8 @@ function scanSession(session) {
     sessionWorkspaces: new Set(),
     mrHits: [],
     hitIndex: 0,
+    tapdHits: [],
+    tapdIndex: 0,
     scanBudget: MAX_SCAN_CHARS,
   }
 
@@ -478,6 +498,14 @@ function scanSession(session) {
       addCandidate(data?.path, 'worktree')
       addCandidate(data?.repositoryRoot, 'worktree')
       continue
+    }
+    // TAPD links come from the user's own words only: an assistant reply that
+    // repeats a link is not the user naming a work item, and a tool result
+    // carries whatever the tool happened to print. A PTC session does not change
+    // this — what the user typed stays a user/message with the user as its source.
+    if (type === 'user/message') {
+      const spoken = userText(data)
+      if (spoken) scan.tapdIndex = collectTapdLinks(spoken, scan.tapdHits, scan.tapdIndex)
     }
     // PTC sessions dispatch inner tool calls as their own events, and the
     // arguments there are already parsed objects; plain tool/call carries a JSON string.
@@ -507,6 +535,7 @@ function scanSession(session) {
   return {
     candidates: scan.candidates.slice(),
     mrHits: scan.mrHits.slice(),
+    tapd: scan.tapdHits.slice(),
     activeCwd: scan.activeCwd,
     headerCwd: typeof header.cwd === 'string' ? header.cwd : '',
     sessionWorkspaces: new Set(scan.sessionWorkspaces),
@@ -577,6 +606,9 @@ async function inspectSession(session, mode) {
     generatedAt: Date.now(),
     pending: meta.pending,
     workspaces: visible,
+    // TAPD is not a property of a repository, so the links sit beside the
+    // workspaces rather than inside one of them.
+    tapd: scan.tapd,
     hidden: hidden.map((key) => describeHiddenEntry(key)),
   }
 }
@@ -1026,6 +1058,68 @@ function collectMergeRequests(text, hits, hitIndex) {
   hits.length = 0
   hits.push(...[...deduped.values()].sort((a, b) => b.at - a.at))
   return index
+}
+
+/** What a person typed into a user/message; '' for any injected message. */
+function userText(data) {
+  if (data === null || typeof data !== 'object') return ''
+  const source = data.source
+  if (source === null || typeof source !== 'object' || source.kind !== 'user') return ''
+  const content = data.content
+  if (!Array.isArray(content)) return ''
+  let text = ''
+  for (const block of content) {
+    if (block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string') {
+      text += block.text + '\n'
+    }
+  }
+  return text.trim()
+}
+
+/**
+ * The TAPD work items one message names, newest mention first. The list is keyed
+ * by type plus identifier rather than by URL: both generations of TAPD's UI
+ * address the same item, and pasting both forms of one link is one work item,
+ * not two entries.
+ */
+function collectTapdLinks(text, hits, hitIndex) {
+  let index = hitIndex
+  const pattern = new RegExp(URL_PATTERN.source, 'g')
+  let match
+  while ((match = pattern.exec(text)) !== null) {
+    const link = parseTapdLink(match[0])
+    if (!link) continue
+    hits.push({ url: link.url, kind: link.kind, id: link.id, at: index })
+    index += 1
+  }
+  const deduped = new Map()
+  for (const hit of hits) deduped.set(hit.kind + ':' + hit.id, hit)
+  hits.length = 0
+  hits.push(...[...deduped.values()].sort((a, b) => b.at - a.at).slice(0, MAX_TAPD_LINKS))
+  return index
+}
+
+function parseTapdLink(candidate) {
+  const url = String(candidate).replace(URL_TAIL, '')
+  let parsed
+  try {
+    parsed = new URL(url)
+  } catch {
+    return null
+  }
+  if (!TAPD_HOST.test(parsed.hostname)) return null
+  const kind = TAPD_KINDS.find((entry) => entry.pattern.test(parsed.pathname))
+  if (!kind) return null
+  // The identifier is the path's last segment, and a saved view has none: its
+  // `…/story/list` ends on a word, while `…/story/detail/1160942802004817211`
+  // ends on the item. Accepting any numeric segment would report the workspace id
+  // of a view URL as a story.
+  const segments = parsed.pathname.split('/').filter(Boolean)
+  const id = segments.length ? segments[segments.length - 1] : ''
+  if (!/^\d{4,}$/.test(id)) return null
+  // The link is kept as the user pasted it: rewriting it into the other UI's
+  // shape would be a guess about an address this plugin cannot verify.
+  return { url, kind: kind.kind, id }
 }
 
 /* ------------------------------------------------------------------ */

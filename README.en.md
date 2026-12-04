@@ -2,7 +2,7 @@
 
 [中文](README.md) · **English**
 
-**A workspace panel for DeepSeek Harness sessions.** Every repository and every checkout a session touched — which branch each one sits on, and which merge request it belongs to — is right there in the conversation header and the right sidebar, so you never have to scroll back through a transcript to remember what you actually worked on.
+**A workspace panel for DeepSeek Harness sessions.** Every repository and every checkout a session touched — which branch each one sits on, and which merge request it belongs to — is right there in the conversation header and the right sidebar, so you never have to scroll back through a transcript to remember what you actually worked on. The TAPD stories, bugs and tasks you pasted into the session are listed there too.
 
 ![The workspace panel in the DSH right sidebar](docs/sidebar.png)
 
@@ -17,6 +17,7 @@ dsh-session-workspaces keeps that information where you cannot miss it:
 - A chip in the conversation header always names the session's workspaces and branches.
 - Click it and the right sidebar opens the **Workspaces** panel, one card per workspace.
 - Each card carries the branch, the path, the remote address and the merge request — the MR is one click away.
+- The bottom of the panel lists the TAPD links you posted in this session, tagged by story / bug / task, ready to open.
 
 ## What you get
 
@@ -27,6 +28,7 @@ dsh-session-workspaces keeps that information where you cannot miss it:
 - **The MR is the only action on a card**: one request per branch, one row each (`#128` / `!34` + its source branch + state), left-aligned into a list so the numbers and states can be scanned down one column; only when there is none do you get the dashed `New MR` fallback. The two are mutually exclusive, and a closed MR no longer appears at all (see below).
 - **The state sits on the row, so nothing has to be opened to see it**: the one still under review reads at full strength with a green `Open` on the right; a merged one is dimmed across the whole row, says `Merged`, and sorts to the bottom of the list — one glance tells you what is left to do. When the state cannot be read, neither end says anything rather than pretending it is open.
 - **One card per repository, not per checkout**: when the repository also has a working-branch checkout, only that one is shown (see below).
+- **This session's TAPD links**: the stories, bugs and tasks you pasted, de-duplicated and listed by type at the bottom of the panel (see below).
 - **Hands off your repositories**: it reads the session log and runs `git` queries; the only thing it writes is its own hide list.
 - Light and dark themes, Chinese and English UI.
 
@@ -74,7 +76,7 @@ The host half (`index.js`) collects every working directory mentioned in the ses
 | `sessionWorkspace` | Whether DSH created this checkout for the session (from the worktree-created record in the log); kept in preference to others when de-duplicating |
 | `cwds` / `sources` | Matching working directories and where they were found |
 
-The top level also carries `cwd`, `gitAvailable` and `generatedAt`.
+The top level also carries `cwd`, `gitAvailable`, `generatedAt`, and `tapd` — the TAPD links the user posted in this session, shaped `{ url, kind, id }` with `kind` being `story` / `bug` / `task`. TAPD does not belong to any repository, so it sits beside `workspaces` rather than inside one of them.
 
 ## Interaction
 
@@ -106,6 +108,17 @@ The MR on a card is "the thing to do now". A closed one is history, so its link 
 - **Only `closed` is dropped**: `merged` still shows, because a merged MR is the record of the work this session did — the row is simply dimmed, says `Merged`, and sorts to the bottom, so it reads apart from the ones still waiting. To drop it too, add one filter in `annotateMergeRequests`.
 - **Unknown state keeps the link**: no `glab` / `gh`, no login, or no answer from the platform means the state is unknown, and the link stays. One extra link beats hiding real work.
 - **The branches are unaffected**: a closed MR's source branch still counts in `branches` (shown by `+N branches`), so closing an MR never makes the workspace look like it never worked on that branch.
+
+## This session's TAPD links
+
+TAPD addresses pile up in a conversation, and scrolling back to find the right one is tedious. The bottom of the panel collects them into one list: a type badge (story / bug / task), the number, and a link.
+
+- **Only what you posted counts**: only `user/message` events with `source.kind === 'user'` are read — links repeated in an assistant reply, addresses printed by a tool, and injected messages such as AGENTS.md or a scheduled task are all ignored.
+- **Only full links**: the host must end in `tapd.cn` (`www.tapd.cn` and its subdomains). A bare number is not a link, and another site's path merely containing `tapd.cn` is not either.
+- **Both UIs are understood**: `tapd_fe/<workspace>/story/detail/<id>` and the older `<workspace>/prong/stories/view/<id>` are the same item, and likewise for bugs (`bug/detail`, `bugtrace/bugs/view`) and tasks (`task/detail`, `prong/tasks/view`).
+- **De-duplicated by type plus number**: pasting both the new and the old address of one story yields one row, linked to the last address you used.
+- **Anything else is dropped**: an iteration card or a saved view is not a story, bug or task, and is not padded into an "other" bucket.
+- **Links only**: the plugin holds no TAPD credential, so it shows no title, status or owner — it will not claim what it cannot verify.
 
 ## Hiding a workspace
 
@@ -156,6 +169,7 @@ That is why `dsh.client.inject` in `package.json` has to include `@deepseek-ai/d
 
 - Workspaces come from the evidence above; the plugin does not scan the disk. A repository that was only glanced at — never entered, never read or written — does not show up.
 - MRs are recognised from links in the session text (`/-/merge_requests/<id>`, `/pull/<id>`); each `iid` is then checked once with `glab` / `gh` so that closed MRs can be dropped. An MR whose state cannot be read is still shown.
+- TAPD links are shown with their type and number only: titles and states would need a TAPD Open API personal token, and the plugin does not take over your credentials.
 - A local `git` binary is required; without it the panel degrades to a "not git" notice.
 - Without a recognisable remote (no origin, or a self-hosted domain) only the branch is shown, and no MR entry is offered.
 

@@ -25,6 +25,8 @@ window.__ModuleLoader__.load({
     /** The right Sidebar tab type this plugin owns; the chip opens it by kind. */
     const TAB_ID = 'session-workspaces/workspaces'
     const TAB_KIND = 'session-workspaces'
+    /** The badge a TAPD link wears; anything else never reaches the panel. */
+    const TAPD_KIND_TEXT = { story: '需求', bug: '缺陷', task: '任务' }
 
     const CSS = [
       '.dsh-sw-chip{display:inline-flex;align-items:center;gap:6px;height:26px;max-width:320px;min-width:0;padding:0 9px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;line-height:1;cursor:pointer;transition:background .12s ease,color .12s ease,border-color .12s ease}',
@@ -99,6 +101,17 @@ window.__ModuleLoader__.load({
       '.dsh-sw-empty-title{color:var(--dsw-alias-label-secondary);font-size:12.5px;font-weight:500}',
       '.dsh-sw-empty-path{word-break:break-all}',
       '.dsh-sw-foot{flex:0 0 auto;display:flex;align-items:center;gap:6px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-tertiary);font-size:10px}',
+      // TAPD work items named in the session: a list of links, not pills, for the
+      // same reason as the requests — the identifiers line up and stay scannable.
+      '.dsh-sw-tapd{display:flex;flex-direction:column;gap:1px;min-width:0;margin-top:2px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1)}',
+      '.dsh-sw-tapd-head{display:flex;align-items:center;gap:6px;padding:0 4px 4px}',
+      '.dsh-sw-tapd-title{font-size:11.5px;font-weight:600;color:var(--dsw-alias-label-secondary)}',
+      '.dsh-sw-tapd-row{display:flex;align-items:center;gap:6px;min-width:0;height:22px;padding:0 6px;border-radius:6px;color:var(--dsw-alias-label-secondary);text-decoration:none;font-size:11px;line-height:1}',
+      '.dsh-sw-tapd-row:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}',
+      '.dsh-sw-tapd-row:focus-visible{outline:2px solid var(--dsw-alias-border-l3);outline-offset:-2px}',
+      '.dsh-sw-tapd-row .dsh-sw-ico{color:inherit;opacity:.75}',
+      '.dsh-sw-tapd-kind{flex:0 0 auto;padding:0 5px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;color:var(--dsw-alias-label-tertiary);font-size:10px;line-height:14px}',
+      '.dsh-sw-tapd-id{flex:0 0 auto;font-family:' + MONO + ';font-size:11px;color:var(--dsw-alias-label-primary)}',
     ].join('\n')
 
     /* ---------------------------------------------------------------- */
@@ -480,6 +493,35 @@ window.__ModuleLoader__.load({
         }))
     }
 
+    /**
+     * The TAPD work items this session named. They are links and nothing more:
+     * the plugin holds no TAPD credential, so it shows the type and the number
+     * the user pasted and lets the browser do the rest.
+     */
+    function TapdList(props) {
+      const links = props.links || []
+      if (!links.length) return null
+      return h('div', { className: 'dsh-sw-tapd' },
+        h('div', { className: 'dsh-sw-tapd-head' },
+          h('span', { className: 'dsh-sw-tapd-title' }, '本会话的 TAPD'),
+          h('span', { className: 'dsh-sw-count' }, links.length + ' 个')),
+        links.map(function (link) {
+          const text = TAPD_KIND_TEXT[link.kind] || '链接'
+          return h('a', {
+            key: link.kind + ':' + link.id,
+            className: 'dsh-sw-tapd-row',
+            href: link.url,
+            target: '_blank',
+            rel: 'noreferrer noopener',
+            title: text + ' · ' + link.url,
+          },
+            h('span', { className: 'dsh-sw-tapd-kind' }, text),
+            h('span', { className: 'dsh-sw-tapd-id' }, '#' + link.id),
+            h('span', { className: 'dsh-sw-spacer' }),
+            h('span', { className: 'dsh-sw-ico' }, h(IconExternal, { size: 11 })))
+        }))
+    }
+
     function WorkspaceCard(props) {
       const workspace = props.workspace
       const hasRemote = Boolean(workspace.remote)
@@ -544,6 +586,7 @@ window.__ModuleLoader__.load({
       const state = loaded.state
       const value = state.value
       const workspaces = (value && value.workspaces) || []
+      const tapd = (value && value.tapd) || []
       const hidden = (value && value.hidden) || []
       const error = state.phase === 'error' ? state.error : ''
       const [showHidden, setShowHidden] = React.useState(false)
@@ -636,7 +679,9 @@ window.__ModuleLoader__.load({
             'aria-label': '刷新工作区信息',
             onClick: function () { loaded.reload() },
           }, h(IconRefresh, { size: 12 }))),
-        h('div', { className: 'dsh-sw-body' }, body),
+        // The links sit under the cards inside the same scrolling body, so one
+        // scroll reaches everything the session touched.
+        h('div', { className: 'dsh-sw-body' }, body, h(TapdList, { links: tapd })),
         hiddenBlock,
         h('div', { className: 'dsh-sw-foot' },
           h('span', { className: 'dsh-sw-ellipsis' },
@@ -746,7 +791,7 @@ window.__ModuleLoader__.load({
               id: 'session-workspaces',
               order: 30,
               title: function () { return '工作区' },
-              description: function () { return '本会话涉及的工作区、分支与 MR' },
+              description: function () { return '本会话涉及的工作区、分支、MR 与 TAPD 链接' },
             }],
           })
         }, 'session-workspaces: sidebar tab type')
