@@ -16,17 +16,17 @@ dsh-session-workspaces keeps that information where you cannot miss it:
 
 - A chip in the conversation header always names the session's workspaces and branches.
 - Click it and the right sidebar opens the **Workspaces** panel, one card per workspace.
-- Each card carries the branch, the path, the remote address and the merge request — the MR is one click away.
+- Each card shows the checked-out branch and its merge requests. The path and remote address are under Details.
 - The bottom of the panel lists the TAPD links you posted in this session, tagged by story / bug / task, ready to open.
 
 ## What you get
 
 - **Header chip**: a single workspace reads `branch icon + repo name | branch`; several read `2 workspaces | 2 branches`, with a small dot when any of them has a merge request.
-- **Right-sidebar panel**, one card per workspace: current branch, checkout path (one-click copy), remote address (the whole line is a link), MR list.
-- **Noise can be hidden**: an eye button on a card hides that workspace from the panel, and the collapsed `hidden` row at the bottom restores it (see below).
-- **One workspace can hold several branches**: the branch on the card is the one the checkout sits on; when a session worked on a service and a job side by side, every merge request names its own source branch, and a `+N branches` tag says how many more branches have no merge request at all.
-- **The MR is the only action on a card**: one request per branch, one row each (`#128` / `!34` + its source branch + state), left-aligned into a list so the numbers and states can be scanned down one column; only when there is none do you get the dashed `New MR` fallback. The two are mutually exclusive, and a closed MR no longer appears at all (see below).
-- **The state sits on the row, so nothing has to be opened to see it**: the one still under review reads at full strength with a green `Open` on the right; a merged one is dimmed across the whole row, says `Merged`, and sorts to the bottom of the list — one glance tells you what is left to do. When the state cannot be read, neither end says anything rather than pretending it is open.
+- **Right-sidebar panel** with workspace, MR, and open MR counts. The current workspace appears first, and each card shows its checked-out branch and merge requests.
+- **Hide a workspace** from its card, then undo the action or restore it from the hidden list.
+- **One workspace can hold several branches.** Each MR names its source branch, and Details lists the remaining branches.
+- **MR list.** Each row shows the number, source branch, and status. When the list is empty, the card offers a New MR link if the remote supports it.
+- **MR status** appears at the end of each row. Open requests come first, merged requests go last, and unavailable statuses are marked as unknown.
 - **One card per repository, not per checkout**: when the repository also has a working-branch checkout, only that one is shown (see below).
 - **This session's TAPD links**: the stories, bugs and tasks you pasted, de-duplicated and listed by type at the bottom of the panel (see below).
 - **Hands off your repositories**: it reads the session log and runs `git` queries; the only thing it writes is its own hide list.
@@ -84,9 +84,9 @@ The top level also carries `cwd`, `gitAvailable`, `generatedAt`, and `tapd` — 
 - **Several workspaces**: cards stack vertically, and any workspace with an MR carries a dot; no extra switcher is needed.
 - **No git workspace**: the chip reads `directory name | not git`, and the panel explains the situation and shows the current working directory.
 - **De-duplication**: several checkouts of one repository collapse into one — a master/main copy gives way to the working branch, and checkouts aimed at the same merge request give way to the one DSH created for the session (next section).
-- **MR and "new MR" never coexist**: a card that already has an MR does not also offer the create link — two links doing the same thing only make the reader choose. Nor are there secondary "open branch" / "repository home" buttons: the remote address line is the link.
-- **On a card**: copy path, refresh in the corner; the branch is displayed but has no copy button. The footer states where the data comes from and shows the reason when a refresh fails.
-- Every external link uses `target=_blank` and `rel="noreferrer noopener"`.
+- **MR and "new MR" never coexist**: a card that already has an MR does not also offer the create link — two entry points doing the same thing only make the reader choose. Nor are there secondary "open branch" / "repository home" buttons: the remote address line is the link.
+- Expand Details for the path, remote, and other branches. Copy the path from the card or refresh from the panel header.
+- Click an existing MR to open its changes in Forge with test files hidden by default. You can change the filter in Forge. Command-click or Control-click opens the browser, which also serves as the fallback when Forge is unavailable.
 
 ## One card per repository
 
@@ -107,7 +107,7 @@ The MR on a card is "the thing to do now". A closed one is history, so its link 
 - **Where the state comes from**: one `glab api` (GitLab) / `gh api` (GitHub) call per `iid`, reusing the CLI credentials already on the machine — the plugin stores no token of its own. The answer is cached for 60 seconds.
 - **Only `closed` is dropped**: `merged` still shows, because a merged MR is the record of the work this session did — the row is simply dimmed, says `Merged`, and sorts to the bottom, so it reads apart from the ones still waiting. To drop it too, add one filter in `annotateMergeRequests`.
 - **Unknown state keeps the link**: no `glab` / `gh`, no login, or no answer from the platform means the state is unknown, and the link stays. One extra link beats hiding real work.
-- **The branches are unaffected**: a closed MR's source branch still counts in `branches` (shown by `+N branches`), so closing an MR never makes the workspace look like it never worked on that branch.
+- The source branch of a closed MR remains available under Details.
 
 ## This session's TAPD links
 
