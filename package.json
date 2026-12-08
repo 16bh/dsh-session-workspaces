@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-workspaces",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "type": "module",
   "description": "在会话头部显示这个会话碰过的每个工作区、它的当前分支与 MR 链接；点开是右侧栏里的工作区面板，底部还列出这个会话里你贴过的 TAPD 需求、缺陷与任务。",
   "keywords": [
