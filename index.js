@@ -101,13 +101,13 @@ export function apply(ctx) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PATH,
-    handler: (req, res) => handleRequest(ctx, state, req, res),
+    handler: (req, res, peer) => handleRequest(ctx, state, req, res, peer),
   }))
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: HIDDEN_ROUTE_PATH,
-    handler: (req, res) => handleHiddenRequest(ctx, state, req, res),
+    handler: (req, res, peer) => handleHiddenRequest(ctx, state, req, res, peer),
   }))
 }
 
@@ -137,14 +137,8 @@ function resetState(state) {
   state.generation += 1
 }
 
-async function handleRequest(ctx, state, req, res) {
-  let admitted = false
-  try {
-    admitted = isAdmitted(ctx, req)
-  } catch (error) {
-    return sendJson(res, 500, failure('admission_unavailable', String(error?.message ?? error)))
-  }
-  if (!admitted) return sendJson(res, 403, failure('forbidden', '这个接口仅对本机 DSH 界面开放'))
+async function handleRequest(ctx, state, req, res, peer) {
+  if (!isAdmitted(peer)) return sendJson(res, 403, failure('forbidden', '这个接口仅对本机 DSH 界面开放'))
 
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     return sendJson(res, 405, failure('method_not_allowed', '仅支持 GET'))
@@ -259,26 +253,9 @@ function pumpRefresh(state) {
 /* admission                                                           */
 /* ------------------------------------------------------------------ */
 
-function isAdmitted(ctx, req) {
-  const connection = ctx.connection ?? ctx.get?.('connection')
-  if (!connection) return false
-
-  let authentication
-  try {
-    authentication = ctx.get?.('connection.authentication')
-  } catch {
-    authentication = undefined
-  }
-
-  const refused = (verdict) => verdict !== null && typeof verdict === 'object' && 'rejection' in verdict
-
-  if (typeof connection.requestRejection === 'function') {
-    return connection.requestRejection(req) === undefined
-  }
-  if (typeof connection.admit === 'function') {
-    return !refused(connection.admit(req, authentication))
-  }
-  throw new TypeError('connection exposes neither requestRejection nor admit')
+/** 只放行 webServer 已认证并交给本 handler 的本机 owner 连接。 */
+function isAdmitted(peer) {
+  return peer?.principal.kind === 'owner'
 }
 
 function sendJson(res, status, body) {
@@ -306,14 +283,8 @@ function failure(code, message) {
  * working in. The list lives in the plugin's own config file, so the panel's
  * hide button and a hand-edited JSON share one source of truth.
  */
-async function handleHiddenRequest(ctx, state, req, res) {
-  let admitted = false
-  try {
-    admitted = isAdmitted(ctx, req)
-  } catch (error) {
-    return sendJson(res, 500, failure('admission_unavailable', String(error?.message ?? error)))
-  }
-  if (!admitted) return sendJson(res, 403, failure('forbidden', '这个接口仅对本机 DSH 界面开放'))
+async function handleHiddenRequest(ctx, state, req, res, peer) {
+  if (!isAdmitted(peer)) return sendJson(res, 403, failure('forbidden', '这个接口仅对本机 DSH 界面开放'))
 
   if (req.method !== 'POST') {
     return sendJson(res, 405, failure('method_not_allowed', '仅支持 POST'))
